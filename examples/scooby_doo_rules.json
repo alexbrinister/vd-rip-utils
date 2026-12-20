@@ -1,0 +1,185 @@
+{
+  "name": "Scooby-Doo! Where Are You? (Season 3 / The Scooby-Doo Show)",
+  "description": "Example whisper-submux phrase-replacement ruleset for 1978 Scooby-Doo DVD rips.",
+  "rules": [
+    {
+      "description": "Theme song line 1 standardization",
+      "max_start_sec": 62,
+      "flags": "i",
+      "pattern": "\\bWe(?:'ve)? got it all together,?\\s+for a brand new show\\.?",
+      "replacement": "We've got it all together for a brand new show."
+    },
+    {
+      "description": "Theme song line 2 mishearing",
+      "max_start_sec": 62,
+      "flags": "i",
+      "pattern": "\\b(?:A[- ])?Scooby-Doo is here to get away we go\\.?",
+      "replacement": "Scooby-Doo is here again, away we go."
+    },
+    {
+      "description": "Theme song line 3 mishearing",
+      "max_start_sec": 62,
+      "flags": "i",
+      "pattern": "\\b(?:Now,\\s+)?(?:A[- ])?Scooby-Doo\\s+(?:ain't (?:running|moving)|and loom|in one and|we want it|I want it|is running)\\s+from\\s+(?:a\\s+spok(?:ey|y)\\s+ghost|us\\s+spooky\\s+ghosts)\\.?",
+      "replacement": "A-Scooby-Doo is running from a spooky ghost."
+    },
+    {
+      "description": "Theme song line 4 mishearing ('Shaggy's busy doing...')",
+      "max_start_sec": 62,
+      "flags": "i",
+      "pattern": "\\b(?:Shaggy\\s+Dizzy(?:'s)?(?:\\s+a-doin'|\\s+doing)|Shaggy\\s+Diz\\s+is\\s+doing|Shaggy\\s+is\\s+a-doin'|Shaggy\\s+(?:isn't\\s+doing|doesn't\\s+do)|Yeah,?\\s+he\\s+isn't\\s+doing)\\s+what he does the most\\.?",
+      "replacement": "Shaggy's busy doing what he does the most."
+    },
+    {
+      "description": "Theme song chorus ('Hey, come on, get involved...')",
+      "max_start_sec": 62,
+      "flags": "i",
+      "pattern": "\\b(?:Hey,?\\s+)?come on,?\\s+get\\s+(?:it,?\\s+)?(?:loud|found|down|Bob|bum|love|come on|pal|blown|involved),?\\s+till the mystery is (?:solved|on)\\.?",
+      "replacement": "Hey, come on, get involved, till the mystery is solved."
+    },
+    {
+      "description": "Theme song chorus truncated start",
+      "max_start_sec": 62,
+      "flags": "i",
+      "pattern": "^Get it found till the mystery is solved\\.?$",
+      "replacement": "Hey, come on, get involved, till the mystery is solved."
+    },
+    {
+      "description": "Theme song final howl ('Scooby-Dooby-Doo!')",
+      "max_start_sec": 62,
+      "flags": "i",
+      "pattern": "^(?:Ooby|Boob(?:y|ie)|Ubi|Umi|Obeid|Do-wee|Woo-wee|Scooby-Doo-?bee-?doo)[-a-zA-Z\\s]*[!.]*$",
+      "replacement": "Scooby-Dooby-Doo!"
+    },
+    {
+      "description": "Whole-episode 'Scooby-Dooby-Doo' variants",
+      "flags": "i",
+      "pattern": "\\b(?:Scooby-Doo-?Boo|Scooby-Doooby-Doo|Scooby-Doo-Dooby-Doo|Scooby-dooby-doo|Ooby-doo?-?(?:o?by|bee|by)-doo|Boob(?:y|ie)-dooby-doo|Ubi-dubi-du(?:b-dub)?)\\b",
+      "replacement": "Scooby-Dooby-Doo"
+    },
+    {
+      "description": "Velma misheard as Thelma or Vilma",
+      "pattern": "\\b(?:Thelma|Vilma)\\b",
+      "replacement": "Velma"
+    },
+    {
+      "description": "Scoob misheard as Scoop, Scoo, or Scooblood",
+      "pattern": "\\b(?:Scoop|Scoo|Scooblood)\\b",
+      "replacement": "Scoob"
+    },
+    {
+      "description": "Lowercase 'scoop' when clearly addressing Scoob",
+      "pattern": "\\b(our|Hey,?|Oh,?|Yeah,?|right,?|matter,?|clear,?|knows,?|backhand,?|wall,?|clams,?)\\s+scoop\\b",
+      "replacement": "\\1 Scoob"
+    },
+    {
+      "description": "Shag and Scoob misheard as Shag and Scrooge",
+      "pattern": "\\bShag and Scrooge\\b",
+      "replacement": "Shag and Scoob"
+    },
+    {
+      "description": "Shag misheard as Chegg",
+      "pattern": "\\bChegg\\b",
+      "replacement": "Shag"
+    },
+    {
+      "description": "Fred misheard as Frank when calling out to the gang",
+      "pattern": "\\bFrank([,!]\\s+Velma)\\b",
+      "replacement": "Fred\\1"
+    },
+    {
+      "description": "Catchphrase typos (Jeepers, Zoinks, Jinkies, Ruh-roh)",
+      "pattern": "\\b(?:Cheapers|Geepers)\\b",
+      "replacement": "Jeepers"
+    },
+    {
+      "description": "Zoinks typo",
+      "pattern": "\\b(?:Zinks|Zoink)\\b",
+      "replacement": "Zoinks"
+    },
+    {
+      "description": "Jinkies typo",
+      "pattern": "\\b(?:Jenkies|Ginkies)\\b",
+      "replacement": "Jinkies"
+    },
+    {
+      "description": "Ruh-roh spacing",
+      "flags": "i",
+      "pattern": "\\b(?:Ruh\\s+row|Row\\s+roh)\\b",
+      "replacement": "Ruh-roh"
+    },
+    {
+      "description": "Shaggy's sentence-initial 'Like,' misheard as 'Mike,'",
+      "pattern": "^Mike,\\s+",
+      "replacement": "Like, "
+    },
+    {
+      "description": "Shaggy's mid-cue 'Like,' misheard as 'Mike,'",
+      "pattern": "([.!?]\\s+)Mike,\\s+",
+      "replacement": "\\1Like, "
+    },
+    {
+      "description": "Shaggy's 'Oh/Zoinks/Hey, like,' misheard as 'Mike,'",
+      "pattern": "\\b(Oh|Zoinks|Hey),\\s+Mike,\\s+",
+      "replacement": "\\1, like, "
+    },
+    {
+      "description": "Proper capitalization for Mystery Machine",
+      "flags": "i",
+      "pattern": "\\bmystery machine\\b",
+      "replacement": "Mystery Machine"
+    },
+    {
+      "description": "Proper capitalization for Scooby Snacks",
+      "flags": "i",
+      "pattern": "\\bscooby[- ]snacks\\b",
+      "replacement": "Scooby Snacks"
+    },
+    {
+      "description": "Proper capitalization for Scooby Snack",
+      "flags": "i",
+      "pattern": "\\bscooby[- ]snack\\b",
+      "replacement": "Scooby Snack"
+    },
+    {
+      "description": "Capitalize gang proper names when lowercased",
+      "pattern": "\\bscooby-doo\\b",
+      "replacement": "Scooby-Doo"
+    },
+    {
+      "description": "Capitalize Scooby",
+      "pattern": "\\bscooby\\b",
+      "replacement": "Scooby"
+    },
+    {
+      "description": "Capitalize Scoob",
+      "pattern": "\\bscoob\\b",
+      "replacement": "Scoob"
+    },
+    {
+      "description": "Capitalize Velma",
+      "pattern": "\\bvelma\\b",
+      "replacement": "Velma"
+    },
+    {
+      "description": "Capitalize Daphne",
+      "pattern": "\\bdaphne\\b",
+      "replacement": "Daphne"
+    },
+    {
+      "description": "Capitalize Fred",
+      "pattern": "\\bfred\\b",
+      "replacement": "Fred"
+    },
+    {
+      "description": "Capitalize Shaggy when used as a name (avoids lowercase adjective puns like 'a little shaggy')",
+      "pattern": "\\b(and|with|for|old|Thanks,?|Hey,?|Oh,?|Look,?|special)\\s+shaggy\\b",
+      "replacement": "\\1 Shaggy"
+    },
+    {
+      "description": "Capitalize Shaggy before direct-address punctuation",
+      "pattern": "\\bshaggy([,!?])",
+      "replacement": "Shaggy\\1"
+    }
+  ]
+}
