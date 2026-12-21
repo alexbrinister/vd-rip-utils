@@ -7,3 +7,6 @@ __pycache__/
 *.dtw.json
 .venv/
 venv/
+.env
+.env.*
+!.env.example

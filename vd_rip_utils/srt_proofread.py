@@ -381,6 +381,69 @@ def print_edits_diff(edits: list[ProposedEdit], label: str) -> None:
         print(f"    + {e.new_text}")
 
 
+def parse_dotenv(path: Path) -> dict[str, str]:
+    """Parse a standard .env file into a dict without modifying os.environ."""
+    values: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        if "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+            quote = val[0]
+            val = val[1:-1]
+            if quote == '"':
+                val = val.replace("\\n", "\n").replace('\\"', '"').replace("\\\\", "\\")
+        else:
+            # Strip inline comments on unquoted values (e.g., KEY=value # comment)
+            val = re.sub(r"\s+#.*$", "", val).strip()
+        values[key] = val
+    return values
+
+
+def load_dotenv_vars(*, env_file: Path | None = None, enabled: bool = True) -> dict[str, str]:
+    """Load variables from .env file(s). Real os.environ always takes precedence over these.
+
+    Search order when env_file is not explicitly provided (later entries override earlier ones):
+      1. ~/.config/vd-rip-utils/.env
+      2. <repo_root>/.env
+      3. ./.env (current working directory)
+    """
+    if not enabled:
+        return {}
+    if env_file is not None:
+        if not env_file.exists():
+            raise FileNotFoundError(f".env file not found: {env_file}")
+        return parse_dotenv(env_file)
+
+    repo_root = Path(__file__).resolve().parent.parent
+    candidates = [
+        Path.home() / ".config" / "vd-rip-utils" / ".env",
+        repo_root / ".env",
+        Path.cwd() / ".env",
+    ]
+    merged: dict[str, str] = {}
+    seen: set[Path] = set()
+    for cand in candidates:
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            continue
+        if resolved in seen or not resolved.is_file():
+            continue
+        seen.add(resolved)
+        merged.update(parse_dotenv(resolved))
+    return merged
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="srt-proofread",
@@ -408,18 +471,28 @@ def build_parser() -> argparse.ArgumentParser:
     llm_grp = p.add_argument_group("OpenAI-compatible LLM endpoint")
     llm_grp.add_argument(
         "--api-base",
-        default=os.environ.get("SRT_PROOFREAD_API_BASE", "http://localhost:8080/v1"),
-        help="Base URL of an OpenAI-compatible API (llama-server, ollama, OpenAI, OpenRouter, Gemini, etc.).",
+        default=None,
+        help="Base URL of an OpenAI-compatible API (env/.env: SRT_PROOFREAD_API_BASE; fallback: http://localhost:8080/v1).",
     )
     llm_grp.add_argument(
         "--model",
-        default=os.environ.get("SRT_PROOFREAD_MODEL", "local"),
-        help="Model name sent to the API endpoint.",
+        default=None,
+        help="Model name sent to the API endpoint (env/.env: SRT_PROOFREAD_MODEL; fallback: local).",
     )
     llm_grp.add_argument(
         "--api-key-env",
         default="OPENAI_API_KEY",
-        help="Environment variable holding the API bearer token (optional for local servers).",
+        help="Environment / .env variable holding the API bearer token (optional for local servers).",
+    )
+    llm_grp.add_argument(
+        "--env-file",
+        default=None,
+        help="Explicit path to a .env file (default: auto-loads ~/.config/vd-rip-utils/.env, <repo>/.env, ./.env).",
+    )
+    llm_grp.add_argument(
+        "--no-env-file",
+        action="store_true",
+        help="Disable automatic loading of .env files.",
     )
     llm_grp.add_argument("--chunk-size", type=int, default=60, help="Editable cues per LLM request.")
     llm_grp.add_argument("--overlap", type=int, default=5, help="Read-only context cues before/after each chunk.")
@@ -471,7 +544,16 @@ def main(argv: list[str] | None = None) -> int:
 
     rules = load_replacement_rules(Path(args.replacements).expanduser().resolve()) if args.replacements else []
     ctx_data = load_context_data(Path(args.context).expanduser().resolve() if args.context else None, args.show)
-    api_key = os.environ.get(args.api_key_env)
+
+    env_file = Path(args.env_file).expanduser().resolve() if args.env_file else None
+    dotenv_vars = load_dotenv_vars(env_file=env_file, enabled=not args.no_env_file)
+
+    def _get_env(var_name: str) -> str | None:
+        return os.environ.get(var_name) or dotenv_vars.get(var_name)
+
+    api_base = args.api_base or _get_env("SRT_PROOFREAD_API_BASE") or "http://localhost:8080/v1"
+    model = args.model or _get_env("SRT_PROOFREAD_MODEL") or "local"
+    api_key = _get_env(args.api_key_env)
     max_ratio = None if args.allow_large_edits else args.max_change_ratio
 
     out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else None
@@ -511,9 +593,9 @@ def main(argv: list[str] | None = None) -> int:
                 llm_edits, rejected = proofread_cues_with_llm(
                     working_cues,
                     context_block=ctx_block,
-                    api_base=args.api_base,
+                    api_base=api_base,
                     api_key=api_key,
-                    model=args.model,
+                    model=model,
                     chunk_size=args.chunk_size,
                     overlap=args.overlap,
                     temperature=args.temperature,

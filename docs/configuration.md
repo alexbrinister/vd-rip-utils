@@ -98,3 +98,22 @@ If you use **Kodi / CoreELEC** or **tinyMediaManager**, `srt-proofread` automati
 Pass `--no-nfo` to disable `.nfo` auto-loading.
 
 Full working example: [`examples/scooby_doo_context.json`](../examples/scooby_doo_context.json).
+
+---
+
+## 3. Environment File (`.env`) for API Keys & Defaults
+
+`srt-proofread` supports zero-dependency `.env` loading so you don't need to export API keys in your shell history. See [`.env.example`](../.env.example) for a template:
+
+```dotenv
+OPENAI_API_KEY=sk-your-api-key-here
+# SRT_PROOFREAD_API_BASE=https://api.openai.com/v1
+# SRT_PROOFREAD_MODEL=gpt-4o-mini
+```
+
+**Auto-load search order** (later entries override earlier ones, and real shell environment variables always take precedence over all `.env` files):
+1. `~/.config/vd-rip-utils/.env`
+2. `<repo_root>/.env`
+3. `./.env` (current working directory)
+
+You can override this with `--env-file /path/to/custom.env` or disable it entirely with `--no-env-file`. Both `.env` and `.env.*` (except `.env.example`) are listed in `.gitignore` so secrets are never accidentally committed.

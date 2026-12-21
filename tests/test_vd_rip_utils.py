@@ -16,8 +16,10 @@ EXAMPLE_CONTEXT = REPO_ROOT / "examples" / "scooby_doo_context.json"
 
 class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
     response_edits = []
+    last_auth_header = None
 
     def do_POST(self):
+        _MockOpenAIHandler.last_auth_header = self.headers.get("Authorization")
         length = int(self.headers.get("Content-Length", "0"))
         _ = self.rfile.read(length)
         payload = {
@@ -139,6 +141,50 @@ class TestMakesub(unittest.TestCase):
 
 
 class TestSrtProofread(unittest.TestCase):
+    def test_dotenv_parsing_and_auth_header(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            env_path = root / "test.env"
+            env_path.write_text(
+                "# Comment line\n"
+                "export TEST_API_KEY='sk-from-dotenv' \n"
+                'SRT_PROOFREAD_MODEL="gpt-test" \n'
+                "UNQUOTED_VAL=hello_world # trailing comment\n",
+                encoding="utf-8",
+            )
+            parsed = srt_proofread.parse_dotenv(env_path)
+            self.assertEqual(parsed["TEST_API_KEY"], "sk-from-dotenv")
+            self.assertEqual(parsed["SRT_PROOFREAD_MODEL"], "gpt-test")
+            self.assertEqual(parsed["UNQUOTED_VAL"], "hello_world")
+
+            # Verify --env-file sends Bearer token to OpenAI-compatible endpoint
+            _MockOpenAIHandler.response_edits = []
+            _MockOpenAIHandler.last_auth_header = None
+            server = http.server.HTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                srt = root / "E01.srt"
+                srt.write_text("1\n00:00:01,000 --> 00:00:02,000\nHello.\n\n", encoding="utf-8")
+                rc = srt_proofread.main(
+                    [
+                        str(srt),
+                        "--diff",
+                        "--env-file",
+                        str(env_path),
+                        "--api-key-env",
+                        "TEST_API_KEY",
+                        "--api-base",
+                        f"http://127.0.0.1:{port}/v1",
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                self.assertEqual(_MockOpenAIHandler.last_auth_header, "Bearer sk-from-dotenv")
+            finally:
+                server.shutdown()
+                server.server_close()
+
     def test_nfo_and_context_loading(self):
         ctx = srt_proofread.load_context_data(EXAMPLE_CONTEXT, None)
         with tempfile.TemporaryDirectory() as td:

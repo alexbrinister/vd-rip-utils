@@ -107,8 +107,7 @@ srt-proofread /media/Show/S3/srts \
   --api-base http://localhost:11434/v1 --model qwen2.5:7b \
   --output-dir /media/Show/S3/srts_clean
 
-# Cloud OpenAI-compatible API (reads bearer token from $OPENAI_API_KEY, never shell history)
-export OPENAI_API_KEY="sk-..."
+# Cloud OpenAI-compatible API (reads OPENAI_API_KEY from environment or .env — see .env.example)
 srt-proofread /media/Show/S3/srts \
   --context ~/.config/vd-rip-utils/scooby_doo_context.json \
   --api-base https://api.openai.com/v1 --model gpt-4o-mini \
@@ -124,7 +123,8 @@ srt-proofread /media/Show/S3/srts \
 | `--report PATH` | — | Save JSON log of all applied edits & reasons. |
 | `--api-base URL` | `http://localhost:8080/v1` | OpenAI-compatible API base URL (env: `SRT_PROOFREAD_API_BASE`). |
 | `--model NAME` | `local` | Model identifier (env: `SRT_PROOFREAD_MODEL`). |
-| `--api-key-env VAR` | `OPENAI_API_KEY` | Environment variable name containing API key (optional for local servers). |
+| `--api-key-env VAR` | `OPENAI_API_KEY` | Environment / `.env` variable name containing API key (optional for local servers). |
+| `--env-file PATH` / `--no-env-file` | auto | Explicit `.env` path, or disable auto-loading (`~/.config/vd-rip-utils/.env`, `<repo>/.env`, `./.env`). Real env vars always override `.env`. |
 | `--chunk-size N` / `--overlap N` | `60` / `5` | Editable cues per request + read-only overlap context cues. |
 | `--max-change-ratio F` / `--allow-large-edits` | `0.65` | Guardrail rejecting LLM edits that rewrite >65% of a `>=5`-word cue. |
 | `--replacements PATH` / `--rules-only` | — | Pass 1 deterministic JSON ruleset (skip LLM with `--rules-only`). |
