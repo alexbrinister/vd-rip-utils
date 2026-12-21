@@ -99,6 +99,15 @@ See the [`docs/`](docs/) directory for full technical guides and references:
 python3 -m unittest discover -s tests -v
 ```
 
+## Privacy & Local-First Design
+
+- `makesub` and `muxsub` operate **100% offline**—no media or text leaves your machine.
+- `srt-proofread` defaults to a **local** OpenAI-compatible endpoint (`http://localhost:8080/v1`, such as `llama-server` or `ollama`) or completely offline deterministic rules (`--rules-only`). If you choose to point `srt-proofread` at a hosted cloud API, check your provider's data-retention and training policies (preferring zero-retention / no-training API tiers) and ensure you are comfortable with their terms for the content you process.
+
+## AI Development Disclosure
+
+This repository—including the Python codebase, tests, and documentation—was written with AI assistance under human direction, design review, and testing against real DVD/Blu-ray rip workflows. As with any automated media utility, preview batch operations with `--dry-run` / `--diff` and keep your `_no-srt` and `.orig` backups until you have verified playback and subtitles.
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).

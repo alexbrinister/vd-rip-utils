@@ -86,6 +86,8 @@ srt-proofread [SRT_INPUTS...] (--in-place | -o DIR | --diff) [OPTIONS]
 
 **Guarantee:** Cue timestamps and cue counts are **never modified**—the LLM only sees numbered cue text and returns sparse JSON patches.
 
+> **Privacy & API data retention:** `srt-proofread` defaults to a local endpoint (`http://localhost:8080/v1`) so subtitle text never leaves your machine or enters third-party training datasets. If you opt into a cloud API, prefer paid API tiers with no-training / zero-data-retention policies and review your provider's terms for the material you submit.
+
 ### Examples
 
 ```bash
