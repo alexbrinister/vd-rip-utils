@@ -1,8 +1,8 @@
-# Subtitle Alignment Deep Dive: Why Whisper Drifts Early and How DTW Fixes It
+# Subtitle Alignment Deep Dive: Why Whisper Drifts Early and How `makesub` Fixes It
 
 If you run stock Whisper on TV episodes or movies, you'll frequently see a frustrating pattern: **subtitles pop onto the screen 2–15 seconds before the character opens their mouth, yet disappear at the exact moment the character finishes speaking.**
 
-This document explains *why* Whisper behaves this way natively, why simple Voice Activity Detection (VAD) fixes break down on real-world media (especially DVD audio and cartoons), and how `whisper-submux` solves it directly against the audio using **Cross-Attention Dynamic Time Warping (DTW)**.
+This document explains *why* Whisper behaves this way natively, why simple Voice Activity Detection (VAD) fixes break down on real-world media (especially DVD AC-3 audio and cartoons), and how `makesub` solves it directly against the audio using **Cross-Attention Dynamic Time Warping (DTW)**.
 
 ---
 
@@ -23,7 +23,7 @@ Those timestamp tokens are trained weakly on internet caption datasets where cap
 ### Why start times drift early while end times stay accurate
 When a 30-second window starts with silence, music, thunder, or sound effects (e.g., 12 seconds of background score before a character speaks at `t = 12.5s`):
 
-1. **Opening timestamp bias:** Immediately after `<|startoftranscript|>` (or right after the previous cue's closing token), Whisper's decoder has a very strong prior to emit `<|0.00|>` (or reuse the previous segment's end timestamp) rather than skipping ahead to `<|12.50|>`.
+1. **Opening timestamp bias:** Immediately after `<|startoftranscript|>` (or right after the previous cue's closing token), Whisper's decoder has a strong prior to emit `<|0.00|>` (or reuse the previous segment's end timestamp) rather than skipping ahead to `<|12.50|>`.
 2. **Closing timestamp clarity:** Once the decoder finishes generating the words of the utterance, its cross-attention sees the acoustic drop-off and following pause right after the last syllable, so it reliably predicts an accurate closing timestamp token (`<|14.86|>`).
 
 The result: a cue like `00:09:09,920 --> 00:09:24,860` (`14.94s`) for a 4-word line (`"Scooby, Shaggy, come here!"`) that was actually spoken from `00:09:23,100` to `00:09:24,800`.
@@ -32,16 +32,16 @@ The result: a cue like `00:09:09,920 --> 00:09:24,860` (`14.94s`) for a 4-word l
 
 ## 2. Why VAD Alone Falls Short
 
-Voice Activity Detection (such as Silero VAD) seems like the obvious fix—detect where speech starts, skip silence, and tighten timestamps. In practice, testing on real DVD rips (1978 *Scooby-Doo!* episodes) uncovered **three distinct failure modes**:
+Voice Activity Detection (such as Silero VAD) seems like the obvious fix—detect where speech starts, skip silence, and tighten timestamps. Testing on real DVD rips uncovered **three distinct failure modes**:
 
-### Failure Mode A: Quiet DVD AC3 loudness (`dialnorm`)
-Untouched DVD Dolby Digital (AC3) audio tracks use dialogue normalization (`dialnorm`, typically `-27 dB` to `-31 dB`). In our test episode, `ffmpeg -af volumedetect` measured:
+### Failure Mode A: Quiet DVD AC-3 loudness (`dialnorm`)
+Untouched DVD Dolby Digital (AC-3) audio tracks carry dialogue normalization (`dialnorm`, typically `-27 dB` to `-31 dB`). In our test episode, `ffmpeg -af volumedetect` measured:
 - `mean_volume: -29.9 dB`
 - `max_volume: -7.1 dB`
 
-Because Silero VAD is trained primarily on `-16 dB` to `-20 dB` speech, running VAD at its default threshold (`0.50`) on raw DVD AC3 audio caused it to discard **82.4% of the episode**—erasing the first 5 minutes of real dialogue and clipping sentence openings.
+Because Silero VAD is trained primarily on `-16 dB` to `-20 dB` speech, running VAD at its default threshold (`0.50`) on raw DVD AC-3 audio discarded **82.4% of the episode**—erasing the first 5 minutes of dialogue and clipping sentence openings.
 
-*Fix in `whisper-submux`:* Before transcription, `whisper-submux` measures `mean_volume` with `volumedetect` and adaptively boosts the **temporary 16 kHz WAV** toward `-18 dB` (clamped to `0..+15 dB` with a soft limiter `alimiter=limit=0.95`). The original video's AC3/AAC audio stream is never modified.
+*Fix in `makesub`:* Before transcription, `makesub` measures `mean_volume` with `volumedetect` and adaptively boosts the **temporary 16 kHz WAV** toward `-18 dB` (clamped to `0..+15 dB` with `alimiter=limit=0.95`). Your original video's audio stream is never modified.
 
 ### Failure Mode B: `whisper.cpp --vad` audio-splicing timestamp corruption
 `whisper.cpp`'s built-in `--vad` flag extracts speech chunks, **concatenates them end-to-end into a single spliced buffer**, transcribes that compressed buffer, and remaps segment timestamps back via a lookup table.
@@ -56,7 +56,7 @@ Ooh! Brand new show! ... Scooby and I found a place that sells mile-long!
 
 ### Failure Mode C: Non-speech sounds fool standalone VAD
 Even when running Silero VAD frame-by-frame (32 ms steps) *outside* Whisper as a post-processor on existing `.srt` cues:
-- **False positives on SFX:** Cartoon snoring, thunder, creaking doors, and laugh tracks inside a cue's leading silence trigger VAD early. On `E16 #149` (`09:09.92 --> 09:24.86`), Silero VAD peaked at `0.81` right at `09:09.95` even though `"Scooby, Shaggy, come here!"` wasn't spoken until `09:23.10`.
+- **False positives on SFX:** Snoring, thunder, creaking doors, and laugh tracks inside a cue's leading silence trigger VAD early. On `E16 #149` (`09:09.92 --> 09:24.86`), Silero VAD peaked at `0.81` right at `09:09.95` even though `"Scooby, Shaggy, come here!"` wasn't spoken until `09:23.10`.
 - **False negatives on noisy speech:** During rain, traffic, or shouting over chase music (`E09 #10–12`), Silero VAD's probability stayed at `0.01–0.02`, completely missing real spoken lines.
 
 ---
@@ -70,7 +70,7 @@ Rather than asking a separate model *"is there generic speech-like energy here?"
 1. **Materializing cross-attention weights (`-nfa`):**
    Modern `whisper.cpp` enables Flash Attention (`-fa`) by default. Flash Attention fuses $QK^T$ inside GPU SRAM for speed, which means the full `(decoder_tokens × 1500_frames)` cross-attention matrix is never written to memory. Passing **`-nfa` (`--no-flash-attn`)** disables Flash Attention so `whisper.cpp` can record the cross-attention maps during decoding.
 2. **Pre-calibrated alignment heads (`-dtw <preset>`):**
-   Not all Transformer attention heads track temporal alignment—specific heads in each Whisper model specialize in monotonic acoustic-to-token alignment (discovered by OpenAI's word-timestamp research). Passing `-dtw large.v3.turbo` (auto-inferred by `whisper-submux` from the model filename) selects those exact heads.
+   Specific attention heads in each Whisper model specialize in monotonic acoustic-to-token alignment. Passing `-dtw large.v3.turbo` (auto-inferred by `makesub` from the model filename) selects those exact heads.
 3. **Dynamic Time Warping path:**
    `whisper.cpp` runs DTW over the averaged alignment-head weights to compute a monotonic minimum-cost alignment between every generated token and its corresponding 20 ms mel frame, exporting a per-token `t_dtw` timestamp (in 10 ms units) via **`-ojf`** (full JSON output).
 
@@ -84,25 +84,25 @@ Because DTW tracks the *actual words Whisper decoded*, it ignores thunder, rain,
 
 ---
 
-## 4. Post-Processing Pipeline in `whisper-submux`
+## 4. Post-Processing Pipeline in `makesub`
 
-Raw DTW JSON still has a few quirks that `whisper_submux.py` cleans up automatically:
+Raw DTW JSON still has a few quirks that `makesub` cleans up automatically:
 
 1. **Start-time tightening with lead-in padding (`--lead-in`, default `0.30s`):**
-   DTW's `t_dtw[0]` typically lands near the center or end of the first spoken syllable (~250–350 ms *after* true acoustic onset). Meanwhile, `t_dtw[-1]` can occasionally overshoot into trailing silence, whereas Whisper's native `seg_end` is already tight. So `whisper-submux` computes:
+   DTW's `t_dtw[0]` typically lands near the center or end of the first spoken syllable (~250–350 ms *after* true acoustic onset). Meanwhile, `t_dtw[-1]` can occasionally overshoot into trailing silence, whereas Whisper's native `seg_end` is already tight. `makesub` computes:
    ```text
    new_start = max(seg_start, t_dtw[0] - lead_in)
    new_end   = seg_end
    ```
-   while ensuring a minimum readable display duration (`max(0.85s, words * 0.22s)`).
+   while enforcing a minimum readable display duration (`max(0.85s, words * 0.22s)`).
 2. **DTW-powered ghost-repetition removal:**
-   Occasionally, across a long silent gap (e.g., 25 seconds before someone calls out `"Scooby-Doo, where are you?"`), Whisper hallucinates 2–4 repeated copies of the upcoming line before the real utterance. When this happens, **all of the ghost copies' DTW timestamps point past their own `seg_end`** (`t_dtw[0] > seg_end + 0.5s`) directly to the real utterance later on. `whisper-submux` detects `t_dtw[0] > seg_end + 0.5s` paired with matching text in the next 1–3 cues and drops the ghost copies—without touching legitimate repeated dialogue.
+   Across long silent gaps (e.g., 25 seconds before someone calls out `"Scooby-Doo, where are you?"`), Whisper occasionally hallucinates 2–4 repeated copies of the upcoming line before the real utterance. When this happens, **all of the ghost copies' DTW timestamps point past their own `seg_end`** (`t_dtw[0] > seg_end + 0.5s`) directly to the real utterance later on. `makesub` detects `t_dtw[0] > seg_end + 0.5s` paired with matching text in the next 1–3 cues and drops the ghost copies—without touching legitimate repeated dialogue.
 3. **Repetition-loop suppression (`-mc 0 -sns`):**
-   Passing `-mc 0` disables conditioning each 30-second window on the prior window's text, eliminating runaway hallucination loops during instrumental chase scenes (dropping temperature fallbacks on `E09` from **116 → 2**). `-sns` suppresses non-speech tags like `[MUSIC]` or `(screaming)`.
+   `-mc 0` disables conditioning each 30-second window on the prior window's text, eliminating runaway hallucination loops during instrumental chase scenes (dropping temperature fallbacks on `E09` from **116 → 2**). `-sns` suppresses non-speech tags like `[MUSIC]`.
 4. **End-credits & full-window phantom cleanup:**
-   Drops known Whisper phantom lines (`"Thank you."`, `"The End"`, `"We'll see you next week."`, `"."`, `"you"`) when they span a full 20–30 s window or appear in the final 30 seconds of instrumental credits.
-5. **Overlap prevention & optional phrase rules:**
-   Clamps overlapping cue boundaries, gently extends ultra-short cues (`< 0.85s`) into following silence if room exists, and applies any user-defined regex rules from `--replacements`.
+   Drops known Whisper phantom lines (`"Thank you."`, `"The End"`, `"We'll see you next week."`, `"."`, `"you"`) when they span a full 20–30 s window or appear in the final 30 seconds of credits.
+5. **Immutable-timestamp proofreading (`srt-proofread`):**
+   Once `makesub` produces aligned `.srt` files, `srt-proofread` fixes phonetic/proper-noun errors without ever letting an LLM touch timestamps—returning only sparse JSON patches keyed by cue ID and applying them programmatically onto the DTW-aligned timings.
 
 ---
 

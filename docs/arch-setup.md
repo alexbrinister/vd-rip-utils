@@ -1,6 +1,6 @@
 # Arch Linux Installation & GPU Setup Guide
 
-`whisper-submux` uses only the Python 3 standard library plus three system binaries: `ffmpeg`, `ffprobe`, and `whisper-cli` (from `whisper.cpp`).
+`vd-rip-utils` uses only the Python 3 standard library plus three system binaries: `ffmpeg`, `ffprobe`, and `whisper-cli` (from `whisper.cpp`).
 
 ---
 
@@ -12,7 +12,7 @@ sudo pacman -S ffmpeg python whisper-cpp
 
 ### Add GPU Acceleration (Choose Your `ggml` Backend)
 
-Arch splits `ggml` GPU backends into separate packages that `whisper-cli` loads dynamically from `/usr/lib/ggml/`:
+Arch splits `ggml` GPU backends into separate packages that `whisper-cli` (and `llama-server`) load dynamically from `/usr/lib/ggml/`:
 
 | Hardware | Package | Command |
 |---|---|---|
@@ -36,83 +36,98 @@ vulkaninfo --summary | grep -Ei 'deviceName|driverInfo|apiVersion'
 
 ---
 
-## 2. Optional AUR Packages (`aurutils` and `yay`)
+## 2. Optional Local LLM Server for `srt-proofread`
 
-While `whisper-cpp` and `ggml-vulkan` are in Arch's official `extra` repo, you may want optional AUR packages such as pre-packaged ggml models (e.g., `whisper.cpp-model-large-v3-turbo-q5_0` / `whisper.cpp-model-base.en`) or alternative `whisper.cpp` builds, as well as visual subtitle editors like `gaupol` (AUR) or `aegisub` (`extra`).
+`srt-proofread` works with any OpenAI-compatible `/v1/chat/completions` endpoint—either a cloud API or a local server:
+
+- **`llama.cpp` (`llama-server`, shares your installed `ggml-vulkan` backend!):**
+  ```bash
+  sudo pacman -S llama.cpp
+  # Example with a 7B/8B Q4_K_M GGUF model (~4.5–5 GB VRAM on a 6 GB GTX 1060):
+  llama-server -m /path/to/qwen2.5-7b-instruct-q4_k_m.gguf --port 8080 -ngl 99
+  ```
+- **`ollama`:**
+  ```bash
+  sudo pacman -S ollama
+  ollama serve
+  ollama pull qwen2.5:7b
+  # Then pass: --api-base http://localhost:11434/v1 --model qwen2.5:7b
+  ```
+
+---
+
+## 3. Optional AUR Packages (`aurutils` and `yay`)
+
+While `whisper-cpp`, `ggml-vulkan`, `ffmpeg`, `llama.cpp`, `mkvtoolnix-gui`, and `aegisub` are in Arch's official `extra` repo, you may want optional AUR packages such as packaged Whisper models, `gaupol` (lightweight SRT editor), `tageditor` (in-place MKV/MP4 tag editor), or `tinymediamanager` (TV/movie metadata & `.nfo` generator for Kodi/Jellyfin/Plex).
 
 ### Using `aurutils`
-Assuming you have a local repository configured in `/etc/pacman.conf` (e.g., `custom`):
+Assuming you have a local repository configured in `/etc/pacman.conf`:
 
 ```bash
-# Optional: install a packaged Whisper model or visual SRT editor from AUR
+# Optional: packaged Whisper model from AUR
 aur sync whisper.cpp-model-large-v3-turbo-q5_0
 sudo pacman -Syu whisper.cpp-model-large-v3-turbo-q5_0
 
-# Optional: visual subtitle editor (for hand-tweaking SRTs before --remux-only)
-aur sync gaupol
-sudo pacman -Syu gaupol
+# Optional: visual SRT editor / MKV tagger / media manager
+aur sync gaupol tageditor tinymediamanager
+sudo pacman -Syu gaupol tageditor tinymediamanager
 ```
 
-> If you install a model via AUR, check where it was placed (`pacman -Ql whisper.cpp-model-large-v3-turbo-q5_0`) and pass that path to `whisper-submux --model /path/to/model.bin`.
+> If you install a model via AUR, check its installed path with `pacman -Ql whisper.cpp-model-large-v3-turbo-q5_0` and pass it to `makesub --model /path/to/model.bin`.
 
 ### Using `yay`
 
 ```bash
-# Optional: install a packaged Whisper model from AUR
+# Optional: packaged Whisper model from AUR
 yay -S whisper.cpp-model-large-v3-turbo-q5_0
 
-# Optional: visual subtitle editor
-yay -S gaupol
+# Optional: visual SRT editor / MKV tagger / media manager
+yay -S gaupol tageditor tinymediamanager
 ```
 
-*(Note: `aegisub` and `subtitlecomposer` are also available in Arch's official `extra` repository via `sudo pacman -S aegisub`.)*
+*(Official `extra` alternatives: `sudo pacman -S aegisub mkvtoolnix-gui`.)*
 
 ---
 
-## 3. Download ggml Models Manually (Recommended)
+## 4. Download ggml Models Manually (Recommended)
 
-Downloading directly from Hugging Face into `~/.cache/whisper-cpp/` matches `whisper-submux`'s default `--model` path with no AUR rebuilds required:
+Downloading directly from Hugging Face into `~/.cache/whisper-cpp/` matches `makesub`'s default `--model` path:
 
 ```bash
 mkdir -p ~/.cache/whisper-cpp
 
-# Recommended: best accuracy-to-speed balance (~573 MB, fits easily in 4–6 GB VRAM)
+# Recommended: best accuracy-to-speed balance (~573 MB, <1 GB VRAM)
 curl -fL -o ~/.cache/whisper-cpp/ggml-large-v3-turbo-q5_0.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 ```
 
 Other useful models:
-- **Unquantized `large-v3-turbo` (~1.6 GB):** `ggml-large-v3-turbo.bin` (virtually identical WER to `q5_0`, slightly slower on memory-bandwidth-bound GPUs).
-- **English-only `medium.en` (`q5_0`, ~539 MB):** `ggml-medium.en-q5_0.bin` (good alternative for noisy English audio).
-- **Fast lightweight `base.en` (~148 MB):** `ggml-base.en.bin` (good for quick drafts or CPU-only machines, though noticeably less accurate on stylized voices/accents).
+- **Unquantized `large-v3-turbo` (~1.6 GB):** `ggml-large-v3-turbo.bin`
+- **English-only `medium.en` (`q5_0`, ~539 MB):** `ggml-medium.en-q5_0.bin`
+- **Lightweight `base.en` (~148 MB):** `ggml-base.en.bin`
 
 ---
 
-## 4. Install `whisper-submux`
+## 5. Install `vd-rip-utils`
 
 ```bash
-git clone git@github.com:alexbrinister/whisper-submux.git
-cd whisper-submux
+git clone git@github.com:alexbrinister/vd-rip-utils.git
+cd vd-rip-utils
 
-# Symlink onto your PATH
+# Option A: Symlink bin/* directly onto your PATH (zero Python dependencies)
 mkdir -p ~/.local/bin
-ln -sf "$PWD/whisper_submux.py" ~/.local/bin/whisper-submux
+ln -sf "$PWD/bin/makesub" ~/.local/bin/makesub
+ln -sf "$PWD/bin/srt-proofread" ~/.local/bin/srt-proofread
+ln -sf "$PWD/bin/muxsub" ~/.local/bin/muxsub
+
+# Option B: Editable Python package install
+# pip install --no-build-isolation -e .
 ```
 
-Ensure `~/.local/bin` is in your `$PATH`, then verify:
+Verify installation:
 
 ```bash
-whisper-submux --version
-whisper-submux --help
+makesub --version
+srt-proofread --version
+muxsub --version
 ```
-
-### Confirming GPU Acceleration Is Active
-Run a quick verbose test or check `whisper-cli` directly—you should see:
-
-```text
-ggml_vulkan: Found 1 Vulkan devices:
-ggml_vulkan: 0 = NVIDIA GeForce GTX 1060 6GB (NVIDIA) ...
-load_backend: loaded Vulkan backend from /usr/lib/ggml/libggml-vulkan.so
-```
-
-If you ever want to compare against CPU-only inference, pass `--cpu` to `whisper-submux` (which forwards `-ng` to `whisper-cli`).

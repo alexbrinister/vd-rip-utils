@@ -58,8 +58,8 @@
       "replacement": "Scooby-Dooby-Doo"
     },
     {
-      "description": "Velma misheard as Thelma or Vilma",
-      "pattern": "\\b(?:Thelma|Vilma)\\b",
+      "description": "Velma misheard as Thelma, Vilma, or Belma",
+      "pattern": "\\b(?:Thelma|Vilma|Belma)\\b",
       "replacement": "Velma"
     },
     {

@@ -1,29 +1,39 @@
-# whisper-submux
+# vd-rip-utils
 
-Generate **audio-aligned** subtitles locally with `whisper.cpp` (`whisper-cli`) and **losslessly remux** them into video files (`.mkv`, `.mp4`, `.m4v`, `.mov`, `.webm`, `.avi`)—with zero re-encoding and zero third-party Python dependencies.
+A composable suite of zero-dependency Python CLI utilities for generating, proofreading, and losslessly embedding subtitles into **DVD and Blu-ray rips** (`.mkv`, `.mp4`, `.m4v`, `.mov`, `.webm`, `.avi`).
 
-Built for DVD/Blu-ray rips and media libraries where subtitles are missing or blank, `whisper-submux` combines GPU-accelerated `whisper.cpp` inference (Vulkan/CUDA/CPU) with **Cross-Attention Dynamic Time Warping (DTW)** to fix Whisper's classic early-starting subtitle drift, applies optional JSON regex phrase corrections, verifies every remuxed file with `ffprobe`, and safely commits results either **in-place** (with automatic `_no-srt` backups) or to a **separate output directory**.
+Instead of forcing raw speech-to-text straight into your video files in a single step, `vd-rip-utils` splits the pipeline into three focused Unix-style tools connected by plain `.srt` files:
 
-## Key Features
+```text
+[DVD / Blu-ray Rip]
+        │
+        ▼
+    makesub        Extract & normalize audio → whisper.cpp (Vulkan/CPU) + Cross-Attention DTW → aligned .srt
+        │
+        ▼
+  srt-proofread    Optional deterministic regex rules + OpenAI-compatible LLM sparse-patch + diff/interactive review
+        │
+        ▼
+     muxsub        Container-aware lossless remux (MKV/MP4/M4V) + ffprobe verification + atomic _no-srt backups
+```
 
-- **Word-accurate start alignment against the audio:** Uses `whisper-cli`'s Cross-Attention DTW (`-nfa -dtw <preset> -ojf`) to tighten early-starting cues directly against the spoken phonemes while keeping accurate end times and stripping silence-gap ghost repetitions.
-- **Adaptive audio loudness normalization:** Automatically boosts quiet temporary WAVs (such as `-30 dB` DVD AC3 dialnorm tracks) toward `-18 dB` before transcription while leaving the original video's audio stream completely untouched.
-- **Crash-safe lossless remuxing:** Copies video, all audio streams, chapters, and metadata bit-for-bit (`-c:v copy -c:a copy`), picks the right soft subtitle codec per container (`subrip` for `.mkv`, `mov_text` for `.mp4`/`.m4v`), verifies every output with `ffprobe`, and atomically swaps in-place with optional backups (`E01_no-srt.mkv`).
-- **Flexible video & SRT workflows:** Embed subtitles in-place or into an output directory; discard temp `.srt`s or archive them in a separate folder; generate `.srt`s only (`--srt-only`), hand-edit them, and re-embed in ~1 second/file (`--remux-only`).
-- **Per-show phrase-replacement rules:** Pass an optional JSON ruleset (`--replacements`) with regex and time-windowed rules for recurring character names, catchphrases, or theme-song lyrics.
-- **Zero Python dependencies:** Pure Python 3.10+ standard library calling `ffmpeg`, `ffprobe`, and `whisper-cli`.
+## Tools at a Glance
+
+| Tool | Responsibility | Network / API? |
+|---|---|---|
+| **`makesub`** | Extracts 16 kHz audio (with adaptive loudness normalization for quiet DVD AC-3 + multi-track / 5.1 center-channel support for Blu-rays), runs `whisper.cpp` with **Cross-Attention DTW** for word-accurate start alignment, and writes clean `.srt` files. | **Offline only** |
+| **`srt-proofread`** | Proofreads `.srt` files using optional regex rules (`--replacements`) and/or any **OpenAI-compatible LLM endpoint** (local `llama-server`/`ollama` or cloud APIs). Timestamps are immutable; supports `--diff`, `--interactive`, and `.nfo` metadata auto-loading. | Local or Cloud HTTP (or offline with `--rules-only`) |
+| **`muxsub`** | Losslessly embeds `.srt` files into `.mkv` (`subrip`) or `.mp4`/`.m4v` (`mov_text`) with `ffprobe` validation, chapter/attachment preservation, Blu-ray `--keep-existing-subs` support, and atomic `_no-srt` backups. | **Offline only** |
 
 ## Quick Start (Arch Linux)
 
 ### 1. Install system dependencies
 
-Core dependencies are available in Arch Linux's official `extra` repository:
-
 ```bash
 sudo pacman -S ffmpeg python whisper-cpp ggml-vulkan
 ```
 
-> **GPU backend note:** `ggml-vulkan` works across NVIDIA (including older Pascal/GTX 10-series cards dropped by CUDA 13), AMD, and Intel GPUs. You can also install `ggml-cuda`, `ggml-hip`, or `ggml-openvino` depending on your hardware—see [docs/arch-setup.md](docs/arch-setup.md) for details, plus AUR instructions using both **`aurutils`** and **`yay`**.
+> **GPU note:** `ggml-vulkan` works across NVIDIA (including older Pascal/GTX 10-series cards dropped by CUDA 13), AMD, and Intel GPUs. See [docs/arch-setup.md](docs/arch-setup.md) for CUDA/HIP/OpenVINO options, optional local LLM setup (`llama.cpp`/`ollama`), and AUR instructions for both **`aurutils`** and **`yay`**.
 
 ### 2. Download a ggml Whisper model
 
@@ -33,32 +43,55 @@ curl -fL -o ~/.cache/whisper-cpp/ggml-large-v3-turbo-q5_0.bin \
   https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin
 ```
 
-### 3. Install `whisper-submux`
+### 3. Install `vd-rip-utils`
 
 ```bash
-git clone git@github.com:alexbrinister/whisper-submux.git
+git clone git@github.com:alexbrinister/vd-rip-utils.git
+cd vd-rip-utils
+
+# Option A: Symlink the executables directly onto your PATH (zero Python deps)
 mkdir -p ~/.local/bin
-ln -s "$PWD/whisper-submux/whisper_submux.py" ~/.local/bin/whisper-submux
+ln -sf "$PWD/bin/makesub" ~/.local/bin/makesub
+ln -sf "$PWD/bin/srt-proofread" ~/.local/bin/srt-proofread
+ln -sf "$PWD/bin/muxsub" ~/.local/bin/muxsub
+
+# Option B: Editable install via pip/uv
+# pip install --no-build-isolation -e .
 ```
 
-### 4. Run on a folder of episodes
+### 4. End-to-end season workflow
 
 ```bash
-# Preview what will happen first
-whisper-submux /path/to/Season3 --in-place --srt-dir /path/to/Season3/srts --dry-run
+# 1. Generate DTW-aligned SRTs into a dedicated subfolder
+makesub /media/Show/Season3 -o /media/Show/Season3/srts
 
-# Transcribe, DTW-align, archive SRTs, back up originals (*_no-srt.mkv), and remux in-place
-whisper-submux /path/to/Season3 --in-place --srt-dir /path/to/Season3/srts
+# 2. Proofread with deterministic rules and/or a local or cloud LLM (preview diff first!)
+srt-proofread /media/Show/Season3/srts \
+  --replacements examples/scooby_doo_rules.json \
+  --context examples/scooby_doo_context.json \
+  --api-base http://localhost:8080/v1 --model local \
+  --diff
+
+# Apply interactively (or automatically with --in-place)
+srt-proofread /media/Show/Season3/srts \
+  --replacements examples/scooby_doo_rules.json \
+  --context examples/scooby_doo_context.json \
+  --api-base http://localhost:8080/v1 --model local \
+  --in-place --interactive
+
+# 3. Losslessly remux verified SRTs into the videos (backing up originals as *_no-srt.mkv)
+muxsub /media/Show/Season3 --in-place --srt-dir /media/Show/Season3/srts
 ```
 
 ## Documentation
 
-For detailed explanations, setup instructions, and configuration examples, see the [`docs/`](docs/) directory:
+See the [`docs/`](docs/) directory for full technical guides and references:
 
-- **[Alignment Deep Dive](docs/alignment-deep-dive.md):** Why Whisper natively starts subtitles too early, why VAD alone fails on noisy/cartoon/DVD audio, how Cross-Attention DTW aligns words directly against the audio, and real CPU vs. Vulkan GPU benchmarks.
-- **[Arch Linux Setup & GPU Guide](docs/arch-setup.md):** Official repo vs. AUR installation (`aurutils` and `yay`), Vulkan vs. CUDA backend selection (including Pascal/`sm_61` caveats), model selection, and optional visual SRT editors.
-- **[Usage & Workflows](docs/usage.md):** Full CLI flag reference and recipes for in-place backups, output directories, SRT archiving, hand-editing + `--remux-only`, recursive folders, and `.mkv`/`.mp4` container details.
-- **[Configuration & Phrase Rules](docs/configuration.md):** JSON schema and regex examples for `--replacements` (see also [`examples/scooby_doo_rules.json`](examples/scooby_doo_rules.json)).
+- **[Usage & Workflows](docs/usage.md):** Full CLI flag reference and recipes for `makesub`, `srt-proofread`, and `muxsub`.
+- **[Alignment Deep Dive](docs/alignment-deep-dive.md):** Why Whisper natively starts subtitles early, why VAD alone fails on DVD AC-3 / cartoon SFX, how Cross-Attention DTW aligns words directly against audio, and real CPU vs. Vulkan GPU benchmarks.
+- **[Configuration Guide](docs/configuration.md):** JSON schemas for `--replacements` regex rules and `srt-proofread` `--context` files (plus Kodi/tinyMediaManager `.nfo` auto-loading).
+- **[Arch Linux Setup & GPU Guide](docs/arch-setup.md):** Official `extra` repo packages, Vulkan vs. CUDA (including Pascal/`sm_61` caveats), AUR setup (`aurutils` and `yay`), and optional local LLM servers.
+- **[Blu-ray vs. DVD Rip Notes](docs/bluray-notes.md):** How MakeMKV Blu-ray rips differ from DVDs (lossless TrueHD/DTS-HD MA audio, 5.1/7.1 center-channel isolation, PGS bitmap subtitles, `--keep-existing-subs`, and OCR + `srt-proofread`).
 
 ## Running Tests
 

@@ -1,0 +1,31 @@
+{
+  "show": "Scooby-Doo! Where Are You? (Season 3 / The Scooby-Doo Show, 1978)",
+  "characters": [
+    "Scooby-Doo",
+    "Scoob",
+    "Shaggy",
+    "Shag",
+    "Velma",
+    "Daphne",
+    "Fred",
+    "Freddy"
+  ],
+  "terms": [
+    "Zoinks",
+    "Jinkies",
+    "Jeepers",
+    "Ruh-roh",
+    "Scooby-Dooby-Doo",
+    "Scooby Snack",
+    "Scooby Snacks",
+    "Mystery Machine"
+  ],
+  "notes": "1978 Hanna-Barbera animated series. Preserve Shaggy's colloquial speech ('Like, ...', 'Scoob', 'Zoinks') and Scooby's speech quirks verbatim; only fix phonetic ASR mishearings and character/place misspellings.",
+  "episodes": {
+    "E09": {
+      "title": "Make a Beeline Away from that Feline",
+      "characters": ["Aunt Olivia", "Miss Derby", "Dr. Bell", "Mr. Bixby", "Haskell"],
+      "synopsis": "In New York City, Daphne's Aunt Olivia receives a mysterious cat medallion while a cat creature robs Bixby Jewelers for the Richmond Ruby."
+    }
+  }
+}

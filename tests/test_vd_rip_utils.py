@@ -1,0 +1,293 @@
+import http.server
+import json
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+
+from vd_rip_utils import common, makesub, muxsub, srt_proofread
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXAMPLE_RULES = REPO_ROOT / "examples" / "scooby_doo_rules.json"
+EXAMPLE_CONTEXT = REPO_ROOT / "examples" / "scooby_doo_context.json"
+
+
+class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
+    response_edits = []
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0"))
+        _ = self.rfile.read(length)
+        payload = {
+            "id": "chatcmpl-test",
+            "object": "chat.completion",
+            "choices": [
+                {
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": json.dumps({"edits": self.response_edits}),
+                    },
+                    "finish_reason": "stop",
+                }
+            ],
+        }
+        body = json.dumps(payload).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        pass
+
+
+class TestCommonAndRules(unittest.TestCase):
+    def test_srt_roundtrip_and_multiline(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sample.srt"
+            cues = [
+                common.SrtCue(1, 1.25, 3.5, "Line one\nLine two"),
+                common.SrtCue(2, 65.0, 68.123, "Second cue"),
+            ]
+            common.write_srt(cues, p)
+            parsed = common.parse_srt(p)
+            self.assertEqual(len(parsed), 2)
+            self.assertEqual(parsed[0].text, "Line one\nLine two")
+            self.assertAlmostEqual(parsed[1].end_sec, 68.123, places=3)
+
+    def test_scooby_rules_including_belma(self):
+        rules = common.load_replacement_rules(EXAMPLE_RULES)
+        self.assertEqual(common.apply_replacement_rules("Belma! Look out!", 120.0, rules), "Velma! Look out!")
+        self.assertEqual(common.apply_replacement_rules("Frank! Velma!", 120.0, rules), "Fred! Velma!")
+        self.assertEqual(common.apply_replacement_rules("Frank Fox escaped.", 120.0, rules), "Frank Fox escaped.")
+        self.assertEqual(common.apply_replacement_rules("A little shaggy.", 120.0, rules), "A little shaggy.")
+        self.assertEqual(common.apply_replacement_rules("Thanks, shaggy!", 120.0, rules), "Thanks, Shaggy!")
+        self.assertEqual(
+            common.apply_replacement_rules("Shaggy Dizzy doing what he does the most.", 25.0, rules),
+            "Shaggy's busy doing what he does the most.",
+        )
+        # Theme rule does not fire past 62s
+        self.assertEqual(
+            common.apply_replacement_rules("Shaggy Dizzy doing what he does the most.", 150.0, rules),
+            "Shaggy Dizzy doing what he does the most.",
+        )
+
+    def test_discovery_skips_backups(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "E01.mkv").write_bytes(b"")
+            (root / "E01_no-srt.mkv").write_bytes(b"")
+            (root / "E01.remux.tmp.mkv").write_bytes(b"")
+            (root / "E01.srt").write_text("", encoding="utf-8")
+            (root / "E01.orig.srt").write_text("", encoding="utf-8")
+
+            vids = common.discover_videos([str(root)], recursive=False, backup_suffix="_no-srt")
+            self.assertEqual([r.name for _, r in vids], ["E01.mkv"])
+            srts = common.discover_srts([str(root)], recursive=False, backup_suffix=".orig")
+            self.assertEqual([r.name for _, r in srts], ["E01.srt"])
+
+
+class TestMakesub(unittest.TestCase):
+    def test_infer_dtw_preset(self):
+        self.assertEqual(makesub.infer_dtw_preset(Path("ggml-large-v3-turbo-q5_0.bin")), "large.v3.turbo")
+        self.assertEqual(makesub.infer_dtw_preset(Path("ggml-medium.en-q5_0.bin")), "medium.en")
+        self.assertIsNone(makesub.infer_dtw_preset(Path("custom.bin")))
+
+    def test_dtw_json_to_srt(self):
+        dtw_data = {
+            "transcription": [
+                {
+                    "offsets": {"from": 0, "to": 29980},
+                    "text": "The End",
+                    "tokens": [{"text": "The", "t_dtw": 100}],
+                },
+                {
+                    "offsets": {"from": 120000, "to": 129400},
+                    "text": "Hey, taxi!",
+                    "tokens": [{"text": "Hey", "t_dtw": 12800}],
+                },
+                {
+                    "offsets": {"from": 233340, "to": 243820},
+                    "text": "Scooby-Doo, where are you?",
+                    "tokens": [{"text": "Scooby", "t_dtw": 26200}],
+                },
+                {
+                    "offsets": {"from": 257800, "to": 262840},
+                    "text": "Scooby-Doo, where are you?",
+                    "tokens": [{"text": "Scooby", "t_dtw": 26180}],
+                },
+                {
+                    "offsets": {"from": 1345000, "to": 1347000},
+                    "text": "Thank you.",
+                    "tokens": [{"text": "Thank", "t_dtw": 134550}],
+                },
+            ]
+        }
+        with tempfile.TemporaryDirectory() as td:
+            out_srt = Path(td) / "out.srt"
+            stats = makesub.dtw_json_to_srt(dtw_data, 1350.0, out_srt)
+            self.assertEqual(stats.output_cues, 2)
+            self.assertEqual(stats.dropped, 3)
+            self.assertEqual(stats.dtw_aligned, 2)
+            txt = out_srt.read_text(encoding="utf-8")
+            self.assertIn("00:02:07,700 --> 00:02:09,400\nHey, taxi!", txt)
+            self.assertIn("00:04:21,500 --> 00:04:22,840\nScooby-Doo, where are you?", txt)
+
+
+class TestSrtProofread(unittest.TestCase):
+    def test_nfo_and_context_loading(self):
+        ctx = srt_proofread.load_context_data(EXAMPLE_CONTEXT, None)
+        with tempfile.TemporaryDirectory() as td:
+            srt = Path(td) / "E09.srt"
+            srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nHi\n\n", encoding="utf-8")
+            nfo = Path(td) / "E09.nfo"
+            nfo.write_text(
+                "<episodedetails><title>Feline Mystery</title><plot>Cat creature in NYC.</plot>"
+                "<actor><name>Don Messick</name></actor></episodedetails>",
+                encoding="utf-8",
+            )
+            block = srt_proofread.format_context_block(ctx, srt, use_nfo=True)
+            self.assertIn("Scooby-Doo", block)
+            self.assertIn("Aunt Olivia", block)
+            self.assertIn("Feline Mystery", block)
+            self.assertIn("Don Messick", block)
+
+    def test_mock_llm_sparse_patch_and_guardrails(self):
+        # Set up mock edits: 1 valid phonetic fix, 1 invalid out-of-range ID, 1 oversized rewrite (rejected)
+        _MockOpenAIHandler.response_edits = [
+            {"id": 1, "text": "Cab! Hey, taxi!", "reason": "Cal -> Cab"},
+            {"id": 2, "text": "Completely unrelated hallucinated rewrite of every single word here!", "reason": "bad"},
+            {"id": 999, "text": "Out of range", "reason": "bad id"},
+        ]
+        server = http.server.HTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                srt = root / "E09.srt"
+                srt.write_text(
+                    "1\n00:02:07,700 --> 00:02:09,420\nCal! Hey, taxi!\n\n"
+                    "2\n00:02:15,400 --> 00:02:17,040\nIt's no use, guys, we can't get a cab.\n\n"
+                    "3\n00:03:00,000 --> 00:03:02,000\nBelma, look!\n\n",
+                    encoding="utf-8",
+                )
+                report = root / "report.json"
+                rc = srt_proofread.main(
+                    [
+                        str(srt),
+                        "--in-place",
+                        "--replacements",
+                        str(EXAMPLE_RULES),
+                        "--context",
+                        str(EXAMPLE_CONTEXT),
+                        "--api-base",
+                        f"http://127.0.0.1:{port}/v1",
+                        "--model",
+                        "mock-model",
+                        "--report",
+                        str(report),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                self.assertTrue((root / "E09.orig.srt").exists())
+                cues = common.parse_srt(srt)
+                self.assertEqual(len(cues), 3)
+                # Timestamps immutable!
+                self.assertEqual(common.fmt_srt_ts(cues[0].start_sec), "00:02:07,700")
+                self.assertEqual(common.fmt_srt_ts(cues[0].end_sec), "00:02:09,420")
+                # Valid LLM edit applied
+                self.assertEqual(cues[0].text, "Cab! Hey, taxi!")
+                # Oversized rewrite rejected by guardrail
+                self.assertEqual(cues[1].text, "It's no use, guys, we can't get a cab.")
+                # Deterministic Pass 1 rule fixed Belma -> Velma
+                self.assertEqual(cues[2].text, "Velma, look!")
+                rep_data = json.loads(report.read_text(encoding="utf-8"))
+                self.assertEqual(rep_data[0]["rejected"], 2)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+
+class TestMuxsubAndMultiAudio(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "ffmpeg/ffprobe required")
+    def test_muxsub_mkv_mp4_and_keep_existing_subs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            in_dir = root / "in"
+            out_dir = root / "out"
+            srt_dir = root / "srts"
+            in_dir.mkdir()
+            srt_dir.mkdir()
+
+            mkv = in_dir / "movie.mkv"
+            mp4 = in_dir / "clip.mp4"
+            sub_orig = srt_dir / "orig.srt"
+            sub_orig.write_text("1\n00:00:00,100 --> 00:00:01,000\nOriginal track\n\n", encoding="utf-8")
+
+            # Create MKV with 2 audio tracks (fra, eng) + 1 existing default subtitle track
+            subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=black:s=160x120:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    "-f", "lavfi", "-i", "sine=frequency=660:duration=2",
+                    "-i", str(sub_orig),
+                    "-map", "0:v", "-map", "1:a", "-map", "2:a", "-map", "3:0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "ac3", "-c:s", "srt",
+                    "-metadata:s:a:0", "language=fra",
+                    "-metadata:s:a:1", "language=eng",
+                    "-metadata:s:s:0", "language=fra",
+                    "-disposition:s:0", "default",
+                    str(mkv),
+                ],
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "ffmpeg", "-v", "error", "-y",
+                    "-f", "lavfi", "-i", "color=c=black:s=160x120:d=2",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    str(mp4),
+                ],
+                check=True,
+            )
+
+            # Test makesub multi-track language selector (Blu-ray style)
+            aud_map, ch, _ = makesub.resolve_audio_stream(mkv, "eng")
+            self.assertEqual(aud_map, "0:a:1")
+            self.assertEqual(ch, 1)
+
+            new_srt = "1\n00:00:00,200 --> 00:00:01,500\nNew Whisper track\n\n"
+            (srt_dir / "movie.srt").write_text(new_srt, encoding="utf-8")
+            (srt_dir / "clip.srt").write_text(new_srt, encoding="utf-8")
+
+            # 1. Append SRT to MKV while keeping existing sub track (default shifts cleanly to new track!)
+            rc = muxsub.main([str(mkv), "--in-place", "--srt-dir", str(srt_dir), "--keep-existing-subs"])
+            self.assertEqual(rc, 0)
+            self.assertTrue((in_dir / "movie_no-srt.mkv").exists())
+            info = common.ffprobe_info(mkv, count_packets=True)
+            subs = [s for s in info["streams"] if s["codec_type"] == "subtitle"]
+            self.assertEqual(len(subs), 2)
+            self.assertEqual(subs[0]["disposition"]["default"], 0)
+            self.assertEqual(subs[1]["disposition"]["default"], 1)
+            self.assertEqual(subs[1]["tags"]["language"], "eng")
+
+            # 2. Output-dir MP4 remux (mov_text)
+            rc = muxsub.main([str(mp4), "--output-dir", str(out_dir), "--srt-dir", str(srt_dir)])
+            self.assertEqual(rc, 0)
+            info_mp4 = common.ffprobe_info(out_dir / "clip.mp4", count_packets=True)
+            subs_mp4 = [s for s in info_mp4["streams"] if s["codec_type"] == "subtitle"]
+            self.assertEqual(len(subs_mp4), 1)
+            self.assertEqual(subs_mp4[0]["codec_name"], "mov_text")
+
+
+if __name__ == "__main__":
+    unittest.main()
