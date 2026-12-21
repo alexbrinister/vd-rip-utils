@@ -19,11 +19,38 @@ EXAMPLE_CONTEXT = REPO_ROOT / "examples" / "scooby_doo_context.json"
 class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
     response_edits = []
     last_auth_header = None
+    reject_temperature = False
+    reject_json_schema = False
+    request_count = 0
 
     def do_POST(self):
         _MockOpenAIHandler.last_auth_header = self.headers.get("Authorization")
+        _MockOpenAIHandler.request_count += 1
         length = int(self.headers.get("Content-Length", "0"))
-        _ = self.rfile.read(length)
+        req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+        if self.reject_temperature and "temperature" in req_body:
+            err = {
+                "error": {
+                    "message": "Unsupported value: 'temperature' does not support 0.0 with this model.",
+                    "param": "temperature",
+                }
+            }
+            body = json.dumps(err).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.reject_json_schema and (req_body.get("response_format") or {}).get("type") == "json_schema":
+            err = {"error": {"message": "json_schema not supported", "param": "response_format"}}
+            body = json.dumps(err).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         payload = {
             "id": "chatcmpl-test",
             "object": "chat.completion",
@@ -37,6 +64,12 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                     "finish_reason": "stop",
                 }
             ],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 25,
+                "total_tokens": 125,
+                "completion_tokens_details": {"reasoning_tokens": 10},
+            },
         }
         body = json.dumps(payload).encode("utf-8")
         self.send_response(200)
@@ -301,9 +334,64 @@ class TestSrtProofread(unittest.TestCase):
                 self.assertEqual(cues[2].text, "Velma, look!")
                 rep_data = json.loads(report.read_text(encoding="utf-8"))
                 self.assertEqual(rep_data[0]["rejected"], 2)
+                self.assertEqual(rep_data[0]["usage"]["total_tokens"], 125)
+                self.assertEqual(rep_data[0]["usage"]["reasoning_tokens"], 10)
         finally:
             server.shutdown()
             server.server_close()
+
+    def test_temperature_fallback_retry_and_sticky_state(self):
+        _MockOpenAIHandler.response_edits = [
+            {"id": 1, "text": "Oh, Velma, look!", "reason": "Belma -> Velma"},
+        ]
+        _MockOpenAIHandler.reject_temperature = True
+        _MockOpenAIHandler.reject_json_schema = True
+        _MockOpenAIHandler.request_count = 0
+        server = http.server.HTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                srt = root / "E01.srt"
+                srt.write_text(
+                    "1\n00:00:01,000 --> 00:00:02,000\nOh, Belma, look!\n\n"
+                    "2\n00:00:03,000 --> 00:00:04,000\nSecond chunk cue.\n\n",
+                    encoding="utf-8",
+                )
+                rc = srt_proofread.main(
+                    [
+                        str(srt),
+                        "--diff",
+                        "--chunk-size",
+                        "1",
+                        "--api-base",
+                        f"http://127.0.0.1:{port}/v1",
+                        "--model",
+                        "reasoning-model",
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                # Chunk 1 fails on temperature -> retries -> fails on json_schema -> succeeds on json_object (3 reqs);
+                # Chunk 2 remembers both sticky flags (1 req) => 4 total requests.
+                self.assertEqual(_MockOpenAIHandler.request_count, 4)
+        finally:
+            _MockOpenAIHandler.reject_temperature = False
+            _MockOpenAIHandler.reject_json_schema = False
+            server.shutdown()
+            server.server_close()
+
+    def test_extract_json_salvages_truncated_response(self):
+        truncated = (
+            '{"edits":['
+            '{"id":10,"text":"Oh, Velma!","reason":"Belma -> Velma"},'
+            '{"id":268,"text":"Scooby-Dooby-Doo, where are you? Pretending you got a'
+        )
+        obj = srt_proofread.extract_json_object(truncated)
+        self.assertEqual(len(obj["edits"]), 1)
+        self.assertEqual(obj["edits"][0]["id"], 10)
+        self.assertEqual(obj["edits"][0]["text"], "Oh, Velma!")
 
     @unittest.skipUnless(shutil.which("patch"), "GNU patch required")
     def test_patch_mode_and_diff2patch_apply_cleanly_with_gnu_patch(self):

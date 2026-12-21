@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sys
+import time
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
@@ -40,6 +41,35 @@ STRICT RULES:
    {"edits": [{"id": <int>, "text": "<corrected complete cue text>", "reason": "<brief reason>"}]}
    If no edits are needed, return: {"edits": []}
 """
+
+
+RESPONSE_JSON_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "subtitle_proofread_edits",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "edits": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "text": {"type": "string"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["id", "text", "reason"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["edits"],
+            "additionalProperties": False,
+        },
+    },
+}
 
 
 @dataclasses.dataclass
@@ -151,8 +181,34 @@ def format_context_block(ctx: dict, srt_path: Path, *, use_nfo: bool) -> str:
     return "\n".join(lines).strip()
 
 
+def _salvage_truncated_edits(raw: str) -> dict | None:
+    """Recover complete edit objects from a truncated JSON response (e.g., max_tokens or recitation filter)."""
+    m = re.search(r'"edits"\s*:\s*\[', raw)
+    if not m:
+        return None
+    decoder = json.JSONDecoder()
+    pos = m.end()
+    edits: list[dict] = []
+    n = len(raw)
+    while pos < n:
+        while pos < n and raw[pos] in " \t\r\n,":
+            pos += 1
+        if pos >= n or raw[pos] == "]":
+            break
+        if raw[pos] != "{":
+            break
+        try:
+            obj, end_pos = decoder.raw_decode(raw, pos)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict) and "id" in obj and "text" in obj:
+            edits.append(obj)
+        pos = end_pos
+    return {"edits": edits} if edits else None
+
+
 def extract_json_object(raw: str) -> dict:
-    """Extract a JSON object from an LLM response (handling optional ```json fences)."""
+    """Extract a JSON object from an LLM response (handling optional ```json fences and truncation)."""
     s = raw.strip()
     if s.startswith("```"):
         s = re.sub(r"^```(?:json)?\s*", "", s)
@@ -167,9 +223,15 @@ def extract_json_object(raw: str) -> dict:
     first = s.find("{")
     last = s.rfind("}")
     if first != -1 and last > first:
-        obj = json.loads(s[first : last + 1])
-        if isinstance(obj, dict):
-            return obj
+        try:
+            obj = json.loads(s[first : last + 1])
+            if isinstance(obj, dict):
+                return obj
+        except json.JSONDecodeError:
+            pass
+    salvaged = _salvage_truncated_edits(s)
+    if salvaged is not None:
+        return salvaged
     raise ValueError(f"Model did not return a valid JSON object: {raw[:200]!r}")
 
 
@@ -180,8 +242,10 @@ def call_openai_compatible(
     model: str,
     system_prompt: str,
     user_prompt: str,
-    temperature: float,
+    temperature: float | None,
     timeout: float,
+    compat_state: dict | None = None,
+    usage_out: dict | None = None,
 ) -> dict:
     """Send a chat completion request to any OpenAI-compatible HTTP endpoint."""
     url = f"{api_base.rstrip('/')}/chat/completions"
@@ -189,15 +253,24 @@ def call_openai_compatible(
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    payload = {
-        "model": model,
-        "temperature": temperature,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_prompt},
-        ],
-        "response_format": {"type": "json_object"},
-    }
+    state = compat_state if compat_state is not None else {}
+
+    def _build_payload() -> dict:
+        body: dict = {
+            "model": model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        if temperature is not None and not state.get("omit_temperature"):
+            body["temperature"] = temperature
+        rf_mode = state.get("response_format_mode", "json_schema")
+        if rf_mode == "json_schema":
+            body["response_format"] = RESPONSE_JSON_SCHEMA
+        elif rf_mode == "json_object":
+            body["response_format"] = {"type": "json_object"}
+        return body
 
     def _post(body: dict) -> dict:
         req = urllib.request.Request(
@@ -209,22 +282,55 @@ def call_openai_compatible(
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
 
-    try:
-        resp_json = _post(payload)
-    except urllib.error.HTTPError as err:
-        # Some local OpenAI-compatible servers reject response_format=json_object
-        if err.code in (400, 422):
-            payload.pop("response_format", None)
-            resp_json = _post(payload)
-        else:
-            body_txt = err.read().decode("utf-8", errors="replace")[:300]
-            raise RuntimeError(f"HTTP {err.code} from {url}: {body_txt}") from err
+    last_parse_err: Exception | None = None
+    for parse_attempt in range(2):
+        resp_json: dict | None = None
+        for _ in range(5):
+            payload = _build_payload()
+            try:
+                resp_json = _post(payload)
+                break
+            except urllib.error.HTTPError as err:
+                body_txt = err.read().decode("utf-8", errors="replace")[:500]
+                # Retry cleanly when models/servers reject optional parameters
+                if err.code in (400, 422):
+                    if "temperature" in payload and "temperature" in body_txt.lower():
+                        state["omit_temperature"] = True
+                        continue
+                    rf_mode = state.get("response_format_mode", "json_schema")
+                    if "response_format" in payload and rf_mode == "json_schema":
+                        state["response_format_mode"] = "json_object"
+                        continue
+                    if "response_format" in payload and rf_mode == "json_object":
+                        state["response_format_mode"] = "none"
+                        continue
+                raise RuntimeError(f"HTTP {err.code} from {url}: {body_txt}") from err
 
-    choices = resp_json.get("choices") or []
-    if not choices:
-        raise RuntimeError(f"Empty choices in response from {url}")
-    content = choices[0].get("message", {}).get("content", "")
-    return extract_json_object(content)
+        if resp_json is None:
+            raise RuntimeError(f"Failed to obtain response from {url}")
+
+        if usage_out is not None:
+            u = resp_json.get("usage") or {}
+            usage_out["requests"] = usage_out.get("requests", 0) + 1
+            usage_out["prompt_tokens"] = usage_out.get("prompt_tokens", 0) + int(u.get("prompt_tokens") or 0)
+            usage_out["completion_tokens"] = usage_out.get("completion_tokens", 0) + int(u.get("completion_tokens") or 0)
+            usage_out["total_tokens"] = usage_out.get("total_tokens", 0) + int(u.get("total_tokens") or 0)
+            p_det = u.get("prompt_tokens_details") or {}
+            c_det = u.get("completion_tokens_details") or {}
+            usage_out["cached_tokens"] = usage_out.get("cached_tokens", 0) + int(p_det.get("cached_tokens") or 0)
+            usage_out["reasoning_tokens"] = usage_out.get("reasoning_tokens", 0) + int(c_det.get("reasoning_tokens") or 0)
+
+        choices = resp_json.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"Empty choices in response from {url}")
+        content = choices[0].get("message", {}).get("content", "")
+        try:
+            return extract_json_object(content)
+        except (ValueError, json.JSONDecodeError) as exc:
+            last_parse_err = exc
+            if parse_attempt == 0:
+                continue
+    raise last_parse_err or RuntimeError(f"Failed to parse JSON response from {url}")
 
 
 def change_ratio(old: str, new: str) -> float:
@@ -295,15 +401,18 @@ def proofread_cues_with_llm(
     model: str,
     chunk_size: int,
     overlap: int,
-    temperature: float,
+    temperature: float | None,
     timeout: float,
     max_change_ratio: float | None,
+    compat_state: dict | None = None,
+    usage_out: dict | None = None,
 ) -> tuple[list[ProposedEdit], int]:
     """Run chunked sparse-patch proofreading; returns (proposed_edits, rejected_count)."""
     proposed: list[ProposedEdit] = []
     rejected = 0
     seen_ids: set[int] = set()
     cue_by_id = {c.index: c for c in cues}
+    state = compat_state if compat_state is not None else {}
 
     for start_idx in range(0, len(cues), chunk_size):
         end_idx = min(len(cues), start_idx + chunk_size)
@@ -318,6 +427,8 @@ def proofread_cues_with_llm(
             user_prompt=user_prompt,
             temperature=temperature,
             timeout=timeout,
+            compat_state=state,
+            usage_out=usage_out,
         )
         raw_edits = result.get("edits", [])
         if not isinstance(raw_edits, list):
@@ -591,11 +702,14 @@ def main(argv: list[str] | None = None) -> int:
 
     out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else None
     report_entries: list[dict] = []
+    compat_state: dict = {}
     total_edits = 0
     failed = 0
 
     for idx, (srt_path, rel_path) in enumerate(srts, 1):
         label = f"[{idx}/{len(srts)}] {rel_path}"
+        t_start = time.monotonic()
+        file_usage: dict = {}
         try:
             orig_cues = parse_srt(srt_path)
             working_cues = [dataclasses.replace(c) for c in orig_cues]
@@ -634,6 +748,8 @@ def main(argv: list[str] | None = None) -> int:
                     temperature=args.temperature,
                     timeout=args.timeout,
                     max_change_ratio=max_ratio,
+                    compat_state=compat_state,
+                    usage_out=file_usage,
                 )
                 edits_for_file.extend(llm_edits)
 
@@ -658,18 +774,25 @@ def main(argv: list[str] | None = None) -> int:
                 e for _, e in sorted(merged_by_id.items()) if e.new_text != orig_by_id[e.cue_id].text
             ]
 
+            def _make_report_entry() -> dict:
+                entry = {
+                    "file": str(srt_path),
+                    "model": None if args.rules_only else model,
+                    "cue_count": len(orig_cues),
+                    "edits": [dataclasses.asdict(e) for e in final_edits],
+                    "rejected": rejected,
+                    "elapsed_sec": round(time.monotonic() - t_start, 3),
+                }
+                if file_usage:
+                    entry["usage"] = file_usage
+                return entry
+
             if args.diff:
                 print_edits_diff(final_edits, label)
                 if rejected:
                     print(f"  (guardrails rejected {rejected} invalid/oversized LLM edit(s))")
                 if args.report:
-                    report_entries.append(
-                        {
-                            "file": str(srt_path),
-                            "edits": [dataclasses.asdict(e) for e in final_edits],
-                            "rejected": rejected,
-                        }
-                    )
+                    report_entries.append(_make_report_entry())
                 continue
 
             if args.patch:
@@ -687,13 +810,7 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"  (guardrails rejected {rejected} invalid/oversized LLM edit(s))", file=sys.stderr)
                 total_edits += len(final_edits)
                 if args.report:
-                    report_entries.append(
-                        {
-                            "file": str(srt_path),
-                            "edits": [dataclasses.asdict(e) for e in final_edits],
-                            "rejected": rejected,
-                        }
-                    )
+                    report_entries.append(_make_report_entry())
                 continue
 
             if args.interactive and final_edits:
@@ -725,13 +842,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{label} | applied={len(final_edits)}{rej_note} -> {dest_note}", flush=True)
 
             if args.report:
-                report_entries.append(
-                    {
-                        "file": str(srt_path),
-                        "edits": [dataclasses.asdict(e) for e in final_edits],
-                        "rejected": rejected,
-                    }
-                )
+                report_entries.append(_make_report_entry())
         except Exception as exc:
             print(f"{label} -> FAILED: {exc}", file=sys.stderr, flush=True)
             failed += 1
