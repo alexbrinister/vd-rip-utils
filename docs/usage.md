@@ -126,7 +126,7 @@ srt-proofread /media/Show/S3/srts \
 | `--api-key-env VAR` | `OPENAI_API_KEY` | Environment / `.env` variable name containing API key (optional for local servers). |
 | `--env-file PATH` / `--no-env-file` | auto | Explicit `.env` path, or disable auto-loading (`~/.config/vd-rip-utils/.env`, `<repo>/.env`, `./.env`). Real env vars always override `.env`. |
 | `--chunk-size N` / `--overlap N` | `60` / `5` | Editable cues per request + read-only overlap context cues. |
-| `--max-change-ratio F` / `--allow-large-edits` | `0.65` | Guardrail rejecting LLM edits that rewrite >65% of a `>=5`-word cue. |
+| `--max-change-ratio F` / `--allow-large-edits` | `0.50` | Guardrail rejecting paraphrases (>50% change), fragment truncations, and adjacent-line expansions. |
 | `--replacements PATH` / `--rules-only` | — | Pass 1 deterministic JSON ruleset (skip LLM with `--rules-only`). |
 | `--context PATH` / `--show NAME` | — | Show/episode context file (`.json` or `.txt`) / show title hint. |
 | `--nfo / --no-nfo` | enabled | Auto-load Kodi/tinyMediaManager `.nfo` metadata if present. |

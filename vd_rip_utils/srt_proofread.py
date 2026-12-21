@@ -34,9 +34,10 @@ STRICT RULES:
 1. Only edit cues with clear phonetic ASR mishearings, proper-noun/character-name misspellings, obvious homophones, or garbled OCR artifacts.
 2. NEVER paraphrase, polish grammar, modernize slang, or remove character voice, stuttering, or catchphrases (e.g., keep "Like, zoinks, Scoob!", "gonna", "ain't").
 3. NEVER edit cues in the [CONTEXT ONLY] sections—only return edits for cue IDs in the [EDITABLE] section.
-4. Keep every replacement phonetically close to the original words. When in doubt, do NOT edit.
-5. Return ONLY a JSON object with this exact schema:
-   {"edits": [{"id": <int>, "text": "<corrected cue text>", "reason": "<brief reason>"}]}
+4. ALWAYS return the COMPLETE cue text for that cue ID—NEVER return only a changed word/phrase fragment, and NEVER move or copy dialogue from an adjacent cue into this cue ID.
+5. Keep every replacement phonetically close to the original words. When in doubt, do NOT edit.
+6. Return ONLY a JSON object with this exact schema:
+   {"edits": [{"id": <int>, "text": "<corrected complete cue text>", "reason": "<brief reason>"}]}
    If no edits are needed, return: {"edits": []}
 """
 
@@ -231,6 +232,33 @@ def change_ratio(old: str, new: str) -> float:
     return 1.0 - difflib.SequenceMatcher(None, old.lower(), new.lower()).ratio()
 
 
+def edit_violates_guardrails(orig_text: str, new_text: str, max_change_ratio: float | None) -> bool:
+    """Return True if an LLM edit looks like a paraphrase, line-shift, or fragment truncation."""
+    if max_change_ratio is None:
+        return False
+    orig_words = orig_text.split()
+    new_words = new_text.split()
+    n_orig = len(orig_words)
+    n_new = len(new_words)
+
+    # Reject fragment truncation (e.g., returning only 'the warlock Anthos' for an 8-word sentence)
+    if n_orig >= 4 and n_new < max(2, int(n_orig * 0.60)):
+        return True
+
+    # Reject line-shift expansion (e.g., pulling an entire adjacent sentence into a 1-4 word cue)
+    if n_new > max(n_orig + 3, int(n_orig * 1.60)):
+        return True
+
+    # Reject high edit distance (allow slightly more slack on 2-3 word cues for single-name fixes)
+    ratio = change_ratio(orig_text, new_text)
+    if n_orig >= 4 and ratio > max_change_ratio:
+        return True
+    if 2 <= n_orig <= 3 and ratio > max(max_change_ratio, 0.55):
+        return True
+
+    return False
+
+
 def build_chunk_prompt(
     cues: list[SrtCue],
     start_idx: int,
@@ -314,12 +342,8 @@ def proofread_cues_with_llm(
             if new_text == orig_cue.text:
                 continue
 
-            # Guardrail: reject excessive rewrites on longer cues (signals paraphrasing)
-            if (
-                max_change_ratio is not None
-                and len(orig_cue.text.split()) >= 5
-                and change_ratio(orig_cue.text, new_text) > max_change_ratio
-            ):
+            # Guardrail: reject paraphrases, adjacent-line shifts, and fragment truncations
+            if edit_violates_guardrails(orig_cue.text, new_text, max_change_ratio):
                 rejected += 1
                 continue
 
@@ -510,8 +534,8 @@ def build_parser() -> argparse.ArgumentParser:
     llm_grp.add_argument(
         "--max-change-ratio",
         type=float,
-        default=0.65,
-        help="Reject LLM edits changing more than this fraction of a >=5-word cue (guards against paraphrasing).",
+        default=0.50,
+        help="Reject LLM edits changing more than this fraction of a cue, plus fragment truncations and adjacent-line expansions.",
     )
     llm_grp.add_argument("--allow-large-edits", action="store_true", help="Disable the --max-change-ratio guardrail.")
 

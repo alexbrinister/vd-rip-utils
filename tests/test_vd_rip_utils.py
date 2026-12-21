@@ -143,6 +143,49 @@ class TestMakesub(unittest.TestCase):
 
 
 class TestSrtProofread(unittest.TestCase):
+    def test_guardrails_catch_truncation_and_line_shifts(self):
+        # Legitimate phonetic/proper-noun fixes MUST pass
+        self.assertFalse(srt_proofread.edit_violates_guardrails("Oh, Belma, look!", "Oh, Velma, look!", 0.50))
+        self.assertFalse(
+            srt_proofread.edit_violates_guardrails(
+                "Why would the warlock Emphilos show up now?",
+                "Why would the warlock Anthos show up now?",
+                0.50,
+            )
+        )
+        self.assertFalse(srt_proofread.edit_violates_guardrails("Cal! Hey, taxi!", "Cab! Hey, taxi!", 0.50))
+
+        # Fragment truncation MUST be rejected
+        self.assertTrue(
+            srt_proofread.edit_violates_guardrails(
+                "Why would the warlock Emphilos show up now?",
+                "the warlock Anthos",
+                0.50,
+            )
+        )
+        # Short-cue adjacent-line expansion MUST be rejected
+        self.assertTrue(
+            srt_proofread.edit_violates_guardrails(
+                "Buggy?",
+                "You mean something buggy, don't you, Mr. Keeble?",
+                0.50,
+            )
+        )
+        self.assertTrue(
+            srt_proofread.edit_violates_guardrails(
+                "It called my name.",
+                "Oh, Scoob, you're not gonna let a little old owl frighten you, are you?",
+                0.50,
+            )
+        )
+        # Unrelated short-cue swap MUST be rejected
+        self.assertTrue(
+            srt_proofread.edit_violates_guardrails("You found us.", "The professor and Chief Manuk.", 0.50)
+        )
+        self.assertTrue(
+            srt_proofread.edit_violates_guardrails("Time, Elmo.", "I'll get it, Scooby.", 0.50)
+        )
+
     def test_dotenv_parsing_and_auth_header(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
