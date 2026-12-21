@@ -15,6 +15,7 @@ dependencies = []
 [project.scripts]
 makesub = "vd_rip_utils.makesub:main"
 srt-proofread = "vd_rip_utils.srt_proofread:main"
+diff2patch = "vd_rip_utils.diff2patch:main"
 muxsub = "vd_rip_utils.muxsub:main"
 
 [tool.setuptools.packages.find]

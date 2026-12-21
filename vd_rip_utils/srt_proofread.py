@@ -18,10 +18,12 @@ from pathlib import Path
 from . import __version__
 from .common import (
     SrtCue,
+    apply_edits_preserving_layout,
     apply_replacement_rules,
     discover_srts,
     fmt_srt_ts,
     load_replacement_rules,
+    make_unified_diff,
     parse_srt,
     write_srt,
 )
@@ -370,15 +372,16 @@ def interactive_review(edits: list[ProposedEdit], filename: str) -> list[Propose
     return accepted
 
 
-def print_edits_diff(edits: list[ProposedEdit], label: str) -> None:
+def print_edits_diff(edits: list[ProposedEdit], label: str, *, stream=None) -> None:
+    out = stream if stream is not None else sys.stdout
     if not edits:
-        print(f"{label}: no changes proposed.")
+        print(f"{label}: no changes proposed.", file=out)
         return
-    print(f"--- {label} ({len(edits)} edit(s)) ---")
+    print(f"--- {label} ({len(edits)} edit(s)) ---", file=out)
     for e in edits:
-        print(f"  #{e.cue_id:>3d} [{fmt_srt_ts(e.start_sec)}] ({e.source}: {e.reason})")
-        print(f"    - {e.old_text}")
-        print(f"    + {e.new_text}")
+        print(f"  #{e.cue_id:>3d} [{fmt_srt_ts(e.start_sec)}] ({e.source}: {e.reason})", file=out)
+        print(f"    - {e.old_text}", file=out)
+        print(f"    + {e.new_text}", file=out)
 
 
 def parse_dotenv(path: Path) -> dict[str, str]:
@@ -457,7 +460,12 @@ def build_parser() -> argparse.ArgumentParser:
     mode = out_grp.add_mutually_exclusive_group(required=True)
     mode.add_argument("--in-place", action="store_true", help="Update .srt files in place (with optional backup).")
     mode.add_argument("-o", "--output-dir", help="Write proofread .srt files to this directory.")
-    mode.add_argument("--diff", action="store_true", help="Preview proposed edits as a diff without writing files.")
+    mode.add_argument(
+        "--patch",
+        action="store_true",
+        help="Write a GNU patch (-p1) compatible POSIX unified diff to stdout (reasons printed to stderr).",
+    )
+    mode.add_argument("--diff", action="store_true", help="Preview proposed edits as a human-readable summary.")
 
     out_grp.add_argument(
         "--backup-suffix",
@@ -466,7 +474,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     out_grp.add_argument("--no-backup", action="store_true", help="Disable backup creation in --in-place mode.")
     out_grp.add_argument("-i", "--interactive", action="store_true", help="Interactively approve/reject each edit.")
-    out_grp.add_argument("--report", default=None, help="Write a JSON audit log of all applied edits to this path.")
+    out_grp.add_argument("-q", "--quiet", action="store_true", help="Suppress stderr reason summaries in --patch mode.")
+    out_grp.add_argument("--report", default=None, help="Write a JSON audit log of all proposed/applied edits to this path.")
 
     llm_grp = p.add_argument_group("OpenAI-compatible LLM endpoint")
     llm_grp.add_argument(
@@ -629,6 +638,38 @@ def main(argv: list[str] | None = None) -> int:
                 print_edits_diff(final_edits, label)
                 if rejected:
                     print(f"  (guardrails rejected {rejected} invalid/oversized LLM edit(s))")
+                if args.report:
+                    report_entries.append(
+                        {
+                            "file": str(srt_path),
+                            "edits": [dataclasses.asdict(e) for e in final_edits],
+                            "rejected": rejected,
+                        }
+                    )
+                continue
+
+            if args.patch:
+                if final_edits:
+                    orig_raw = srt_path.read_text(encoding="utf-8-sig")
+                    edit_map = {e.cue_id: e.new_text for e in final_edits}
+                    new_raw = apply_edits_preserving_layout(orig_raw, edit_map)
+                    patch_str = make_unified_diff(orig_raw, new_raw, rel_path)
+                    if patch_str:
+                        sys.stdout.write(patch_str)
+                        sys.stdout.flush()
+                if not args.quiet:
+                    print_edits_diff(final_edits, label, stream=sys.stderr)
+                    if rejected:
+                        print(f"  (guardrails rejected {rejected} invalid/oversized LLM edit(s))", file=sys.stderr)
+                total_edits += len(final_edits)
+                if args.report:
+                    report_entries.append(
+                        {
+                            "file": str(srt_path),
+                            "edits": [dataclasses.asdict(e) for e in final_edits],
+                            "rejected": rejected,
+                        }
+                    )
                 continue
 
             if args.interactive and final_edits:
@@ -671,14 +712,21 @@ def main(argv: list[str] | None = None) -> int:
             print(f"{label} -> FAILED: {exc}", file=sys.stderr, flush=True)
             failed += 1
 
-    if args.report and not args.diff:
+    if args.report:
         rep_path = Path(args.report).expanduser().resolve()
         rep_path.parent.mkdir(parents=True, exist_ok=True)
         rep_path.write_text(json.dumps(report_entries, indent=2), encoding="utf-8")
-        print(f"Saved edit report: {rep_path}")
+        out_stream = sys.stderr if args.patch else sys.stdout
+        print(f"Saved edit report: {rep_path}", file=out_stream)
 
-    if not args.diff:
+    if not args.diff and not args.patch:
         print(f"\nDone: {total_edits} total edit(s) applied across {len(srts) - failed}/{len(srts)} file(s).")
+    elif args.patch and not args.quiet:
+        print(
+            f"\nGenerated patch with {total_edits} edit(s) across {len(srts) - failed}/{len(srts)} file(s). "
+            f"Apply inside your SRT directory with: patch -p1 < changes.patch",
+            file=sys.stderr,
+        )
     return 1 if failed else 0
 
 

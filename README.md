@@ -22,7 +22,8 @@ Instead of forcing raw speech-to-text straight into your video files in a single
 | Tool | Responsibility | Network / API? |
 |---|---|---|
 | **`makesub`** | Extracts 16 kHz audio (with adaptive loudness normalization for quiet DVD AC-3 + multi-track / 5.1 center-channel support for Blu-rays), runs `whisper.cpp` with **Cross-Attention DTW** for word-accurate start alignment, and writes clean `.srt` files. | **Offline only** |
-| **`srt-proofread`** | Proofreads `.srt` files using optional regex rules (`--replacements`) and/or any **OpenAI-compatible LLM endpoint** (local `llama-server`/`ollama` or cloud APIs). Timestamps are immutable; supports `--diff`, `--interactive`, and `.nfo` metadata auto-loading. | Local or Cloud HTTP (or offline with `--rules-only`) |
+| **`srt-proofread`** | Proofreads `.srt` files using optional regex rules (`--replacements`) and/or any **OpenAI-compatible LLM endpoint** (local `llama-server`/`ollama` or cloud APIs). Timestamps are immutable; supports single-pass review-and-apply via `--patch` (POSIX unified diff for GNU `patch`), `--interactive`, and `.nfo` metadata auto-loading. | Local or Cloud HTTP (or offline with `--rules-only`) |
+| **`diff2patch`** | Converts human-readable `srt-proofread --diff` output into a GNU `patch -p1` compatible POSIX unified `.patch` file so reviewed diffs can be applied without re-running the LLM. | **Offline only** |
 | **`muxsub`** | Losslessly embeds `.srt` files into `.mkv` (`subrip`) or `.mp4`/`.m4v` (`mov_text`) with `ffprobe` validation, chapter/attachment preservation, Blu-ray `--keep-existing-subs` support, and atomic `_no-srt` backups. | **Offline only** |
 
 ## Quick Start (Arch Linux)
@@ -53,6 +54,7 @@ cd vd-rip-utils
 mkdir -p ~/.local/bin
 ln -sf "$PWD/bin/makesub" ~/.local/bin/makesub
 ln -sf "$PWD/bin/srt-proofread" ~/.local/bin/srt-proofread
+ln -sf "$PWD/bin/diff2patch" ~/.local/bin/diff2patch
 ln -sf "$PWD/bin/muxsub" ~/.local/bin/muxsub
 
 # Option B: Editable install via pip/uv
@@ -65,19 +67,15 @@ ln -sf "$PWD/bin/muxsub" ~/.local/bin/muxsub
 # 1. Generate DTW-aligned SRTs into a dedicated subfolder
 makesub /media/Show/Season3 -o /media/Show/Season3/srts
 
-# 2. Proofread with deterministic rules and/or a local or cloud LLM (preview diff first!)
+# 2. Proofread in ONE pass: save a GNU patch-compatible .patch (reasons print to stderr)
 srt-proofread /media/Show/Season3/srts \
   --replacements examples/scooby_doo_rules.json \
   --context examples/scooby_doo_context.json \
   --api-base http://localhost:8080/v1 --model local \
-  --diff
+  --patch > /media/Show/Season3/srts.patch
 
-# Apply interactively (or automatically with --in-place)
-srt-proofread /media/Show/Season3/srts \
-  --replacements examples/scooby_doo_rules.json \
-  --context examples/scooby_doo_context.json \
-  --api-base http://localhost:8080/v1 --model local \
-  --in-place --interactive
+# Review/trim hunks in srts.patch, then apply directly without paying for a second LLM pass:
+(cd /media/Show/Season3/srts && patch -p1 < ../srts.patch)
 
 # 3. Losslessly remux verified SRTs into the videos (backing up originals as *_no-srt.mkv)
 muxsub /media/Show/Season3 --in-place --srt-dir /media/Show/Season3/srts

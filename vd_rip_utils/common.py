@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import difflib
 import json
 import re
 import shutil
@@ -100,6 +101,80 @@ def write_srt(cues: list[SrtCue], path: Path) -> None:
     with path.open("w", encoding="utf-8") as f:
         for i, cue in enumerate(cues, 1):
             f.write(f"{i}\n{fmt_srt_ts(cue.start_sec)} --> {fmt_srt_ts(cue.end_sec)}\n{cue.text}\n\n")
+
+
+def apply_edits_preserving_layout(raw_text: str, edit_map: dict[int, str]) -> str:
+    """Apply cue text edits (keyed by 1-based cue index) while preserving exact timestamps & layout."""
+    if not edit_map:
+        return raw_text
+    eol = "\r\n" if "\r\n" in raw_text else "\n"
+    lines = raw_text.splitlines(keepends=True)
+    out: list[str] = []
+    n = len(lines)
+    i = 0
+    cue_num = 0
+
+    while i < n:
+        # Preserve blank separator lines verbatim
+        if lines[i].strip() == "":
+            out.append(lines[i])
+            i += 1
+            continue
+
+        # Collect non-blank block
+        block_start = i
+        while i < n and lines[i].strip() != "":
+            i += 1
+        block = lines[block_start:i]
+
+        ts_idx = -1
+        if len(block) >= 2 and " --> " in block[1]:
+            ts_idx = 1
+        elif " --> " in block[0]:
+            ts_idx = 0
+
+        if ts_idx == -1:
+            out.extend(block)
+            continue
+
+        cue_num += 1
+        if cue_num not in edit_map:
+            out.extend(block)
+            continue
+
+        # Keep index + timestamp lines verbatim, replace only the cue text lines
+        out.extend(block[: ts_idx + 1])
+        new_lines = edit_map[cue_num].split("\n")
+        last_had_eol = block[-1].endswith(("\n", "\r\n"))
+        for idx_l, text_line in enumerate(new_lines):
+            if idx_l < len(new_lines) - 1 or last_had_eol:
+                out.append(text_line + eol)
+            else:
+                out.append(text_line)
+
+    return "".join(out)
+
+
+def make_unified_diff(orig_raw: str, new_raw: str, rel_path: Path) -> str:
+    """Generate a POSIX unified diff (patch -p1 compatible) between original and updated SRT text."""
+    if orig_raw == new_raw:
+        return ""
+    rel_posix = rel_path.as_posix()
+    orig_lines = orig_raw.splitlines(keepends=True)
+    new_lines = new_raw.splitlines(keepends=True)
+    # Ensure trailing newline for clean GNU patch handling
+    if orig_lines and not orig_lines[-1].endswith(("\n", "\r\n")):
+        orig_lines[-1] += "\n"
+    if new_lines and not new_lines[-1].endswith(("\n", "\r\n")):
+        new_lines[-1] += "\n"
+    diff_iter = difflib.unified_diff(
+        orig_lines,
+        new_lines,
+        fromfile=f"a/{rel_posix}",
+        tofile=f"b/{rel_posix}",
+        n=3,
+    )
+    return "".join(diff_iter)
 
 
 def load_replacement_rules(path: Path) -> list[ReplacementRule]:

@@ -1,13 +1,15 @@
 import http.server
+import io
 import json
 import shutil
 import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from vd_rip_utils import common, makesub, muxsub, srt_proofread
+from vd_rip_utils import common, diff2patch, makesub, muxsub, srt_proofread
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE_RULES = REPO_ROOT / "examples" / "scooby_doo_rules.json"
@@ -259,6 +261,72 @@ class TestSrtProofread(unittest.TestCase):
         finally:
             server.shutdown()
             server.server_close()
+
+    @unittest.skipUnless(shutil.which("patch"), "GNU patch required")
+    def test_patch_mode_and_diff2patch_apply_cleanly_with_gnu_patch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            srts_a = root / "srts_a"
+            srts_b = root / "srts_b"
+            srts_a.mkdir()
+            srts_b.mkdir()
+
+            orig_content = (
+                "1\n00:00:14,760 --> 00:00:18,040\nWe got it all together for a brand new show.\n\n"
+                "2\n00:02:15,400 --> 00:02:17,040\nBelma! Look out!\n\n"
+                "3\n00:03:00,000 --> 00:03:02,000\nFrank Fox escaped.\n\n"
+            )
+            (srts_a / "E01.srt").write_text(orig_content, encoding="utf-8")
+            (srts_b / "E01.srt").write_text(orig_content, encoding="utf-8")
+
+            # 1. Test srt-proofread --patch -> real GNU patch -p1
+            patch_out = io.StringIO()
+            err_out = io.StringIO()
+            with redirect_stdout(patch_out), redirect_stderr(err_out):
+                rc = srt_proofread.main(
+                    [
+                        str(srts_a),
+                        "--patch",
+                        "--rules-only",
+                        "--replacements",
+                        str(EXAMPLE_RULES),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            patch_text = patch_out.getvalue()
+            self.assertIn("--- a/E01.srt", patch_text)
+            self.assertIn("+++ b/E01.srt", patch_text)
+            self.assertIn("Velma! Look out!", patch_text)
+
+            patch_file = root / "direct.patch"
+            patch_file.write_text(patch_text, encoding="utf-8")
+            subprocess.run(["patch", "-p1", "--silent"], cwd=srts_a, input=patch_file.read_bytes(), check=True)
+            cues_a = common.parse_srt(srts_a / "E01.srt")
+            self.assertEqual(cues_a[0].text, "We've got it all together for a brand new show.")
+            self.assertEqual(cues_a[1].text, "Velma! Look out!")
+            self.assertEqual(cues_a[2].text, "Frank Fox escaped.")
+
+            # 2. Test srt-proofread --diff -> diff2patch -> real GNU patch -p1
+            human_out = io.StringIO()
+            with redirect_stdout(human_out):
+                rc = srt_proofread.main(
+                    [
+                        str(srts_b),
+                        "--diff",
+                        "--rules-only",
+                        "--replacements",
+                        str(EXAMPLE_RULES),
+                    ]
+                )
+            self.assertEqual(rc, 0)
+            human_diff_file = root / "human.diff"
+            human_diff_file.write_text(human_out.getvalue(), encoding="utf-8")
+
+            converted_patch = root / "converted.patch"
+            rc = diff2patch.main([str(human_diff_file), "--srt-dir", str(srts_b), "-o", str(converted_patch), "--strict"])
+            self.assertEqual(rc, 0)
+            subprocess.run(["patch", "-p1", "--silent"], cwd=srts_b, input=converted_patch.read_bytes(), check=True)
+            self.assertEqual((srts_a / "E01.srt").read_text(encoding="utf-8"), (srts_b / "E01.srt").read_text(encoding="utf-8"))
 
 
 class TestMuxsubAndMultiAudio(unittest.TestCase):
