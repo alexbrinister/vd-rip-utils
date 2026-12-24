@@ -108,9 +108,59 @@ srt-proofread /media/Show/S3/srts \
 # Cloud OpenAI-compatible API: single-pass reviewable .patch (reads OPENAI_API_KEY from .env)
 srt-proofread /media/Show/S3/srts \
   --context ~/.config/vd-rip-utils/scooby_doo_context.json \
-  --api-base https://api.openai.com/v1 --model gpt-4o-mini \
-  --chunk-size 400 --patch > /media/Show/S3/s3.patch
+  --api-base https://api.openai.com/v1 --model gpt-6-luna \
+  --reasoning-effort medium --chunk-size 400 --patch > /media/Show/S3/s3.patch
 (cd /media/Show/S3/srts && patch -p1 < ../s3.patch)
+
+# Two-pass workflow via a local LiteLLM proxy (fast Pass 1 + frontier Pass-2 diff judge)
+srt-proofread /media/Show/S1/srts \
+  --context ~/.config/vd-rip-utils/scooby_doo_s1_context.json \
+  --api-base http://localhost:4000/v1 --api-key-env LITELLM_MASTER_KEY \
+  --model gpt-6-luna --reasoning-effort medium --chunk-size 400 \
+  --pass2-model claude-opus-5-6 --pass2-mode diff --pass2-reasoning-effort high \
+  --patch --report /media/Show/S1/s1_p12_report.json > /media/Show/S1/s1.patch
+
+# Re-run ONLY Pass 2 against frozen Pass 1 edits from a saved --report (ideal for comparing judges)
+srt-proofread /media/Show/S1/srts \
+  --from-report /media/Show/S1/s1_pass1_report.json \
+  --api-base http://localhost:4000/v1 --api-key-env LITELLM_MASTER_KEY \
+  --pass2-model gpt-6.3-astra --pass2-mode diff --pass2-reasoning-effort xhigh \
+  --patch --report /media/Show/S1/s1_judge_astra.json > /media/Show/S1/s1_astra.patch
+```
+
+### Second-Pass Judging (`--pass2-*`)
+Even strong budget reasoning models occasionally make subtle semantic or boundary slips (e.g., altering an unusual character name or lyric). `srt-proofread` supports an optional second pass with two modes:
+
+- **`--pass2-mode diff` (default, precision-focused, low cost):** Sends Pass 2 *only* Pass 1's candidate edits with ±`--pass2-context` (default 3) read-only surrounding cues, showing both `[ORIGINAL]` and `[PASS1]`. Pass 2 returns `keep`, `revert`, or `revise` for each candidate edit. Because input size is small, even a frontier judge costs a fraction of a full pass.
+- **`--pass2-mode full` (precision + recall, higher cost):** Sends the entire transcript with Pass 1 edits annotated inline (`ORIGINAL: ... | PASS1: ...`), letting Pass 2 revert bad Pass 1 edits, revise partial fixes, *and* catch missed ASR errors on untouched cues.
+- **Model selection:** `srt-proofread` intentionally does **not** restrict `--pass2-model` to a hardcoded allowlist—any OpenAI-compatible local or cloud model works. In practice, frontier reasoning models (e.g., `gpt-6.3-astra`, `claude-opus-5-6`, `gemini-4-carbon`, `muse-wonder`) or a model from a *different* family than Pass 1 perform best as judges because they avoid correlated blind spots.
+
+### Multi-Provider Routing (LiteLLM Proxy & External Routers)
+Because `srt-proofread` speaks standard OpenAI `/v1/chat/completions` (including `reasoning_effort` and `response_format: json_schema` with automatic sticky fallbacks), you can point `--api-base` at:
+- **Direct OpenAI-compatible endpoints:** OpenAI (`https://api.openai.com/v1`), Google Gemini (`https://generativelanguage.googleapis.com/v1beta/openai/`), local `llama-server` / Ollama.
+- **Local LiteLLM Proxy (`http://localhost:4000/v1`):** Recommended when routing across OpenAI, Gemini, Anthropic Claude, and Meta Muse using your own direct API keys. Notably, Anthropic's direct OpenAI-compatibility endpoint currently ignores `reasoning_effort` and `response_format`, whereas LiteLLM translates OpenAI `reasoning_effort` into Anthropic's native thinking/effort parameters automatically.
+- **External OpenAI-compatible routers** (e.g., OpenRouter at `https://openrouter.ai/api/v1`).
+
+Minimal local `litellm_config.yaml` example (run separately with `litellm --config litellm_config.yaml --port 4000`):
+
+```yaml
+model_list:
+  - model_name: gpt-6-luna
+    litellm_params:
+      model: openai/gpt-6-luna
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gpt-6.3-astra
+    litellm_params:
+      model: openai/gpt-6.3-astra
+      api_key: os.environ/OPENAI_API_KEY
+  - model_name: gemini-4-carbon
+    litellm_params:
+      model: gemini/gemini-4-carbon
+      api_key: os.environ/GEMINI_API_KEY
+  - model_name: claude-opus-5-6
+    litellm_params:
+      model: anthropic/claude-opus-5-6
+      api_key: os.environ/ANTHROPIC_API_KEY
 ```
 
 ### Key Flags
@@ -120,14 +170,21 @@ srt-proofread /media/Show/S3/srts \
 | `-q, --quiet` | off | Suppress stderr reason summaries in `--patch` mode. |
 | `--backup-suffix SUFFIX` / `--no-backup` | `.orig` | Backup original SRT as `<stem>.orig.srt` in `--in-place` mode. |
 | `-i, --interactive` | off | Confirm `[y]es / [n]o / [e]dit / [a]ll / [q]uit` for each proposed change. |
-| `--report PATH` | — | Save JSON log of all applied edits & reasons. |
+| `--report PATH` | — | Save JSON audit log of edits, rejections, timing, and token/reasoning usage (for Pass 1 & Pass 2). |
 | `--api-base URL` | `http://localhost:8080/v1` | OpenAI-compatible API base URL (env: `SRT_PROOFREAD_API_BASE`). |
 | `--model NAME` | `local` | Model identifier (env: `SRT_PROOFREAD_MODEL`). |
+| `--reasoning-effort LEVEL` | *(omitted)* | Optional `reasoning_effort` (`none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`; env: `SRT_PROOFREAD_REASONING_EFFORT`). Auto-omitted on HTTP 400 if unsupported. |
 | `--api-key-env VAR` | `OPENAI_API_KEY` | Environment / `.env` variable name containing API key (optional for local servers). |
 | `--env-file PATH` / `--no-env-file` | auto | Explicit `.env` path, or disable auto-loading (`~/.config/vd-rip-utils/.env`, `<repo>/.env`, `./.env`). Real env vars always override `.env`. |
 | `--chunk-size N` / `--overlap N` | `60` / `5` | Editable cues per request + read-only overlap context cues. |
-| `--max-change-ratio F` / `--allow-large-edits` | `0.50` | Guardrail rejecting paraphrases (>50% change), fragment truncations, and adjacent-line expansions. |
-| `--replacements PATH` / `--rules-only` | — | Pass 1 deterministic JSON ruleset (skip LLM with `--rules-only`). |
+| `--max-change-ratio F` / `--allow-large-edits` | `0.50` | Guardrail rejecting paraphrases (>50% change), fragment truncations, contiguous edge word drops, and adjacent-cue copies. |
+| `--pass2-model NAME` | — | Enable optional Pass 2 judge/audit model (env: `SRT_PROOFREAD_PASS2_MODEL`). |
+| `--pass2-mode {diff,full}` | `diff` | Audit only Pass 1's candidate edits (`diff`) or full transcript with Pass 1 diffs inline (`full`). |
+| `--pass2-api-base URL` / `--pass2-api-key-env VAR` | *(Pass 1 values)* | Separate endpoint / API key env var for Pass 2 (env: `SRT_PROOFREAD_PASS2_API_BASE`). |
+| `--pass2-reasoning-effort LEVEL` | *(omitted)* | Optional `reasoning_effort` for Pass 2 (env: `SRT_PROOFREAD_PASS2_REASONING_EFFORT`). |
+| `--pass2-context N` / `--pass2-chunk-size N` | `3` / `40` (`diff`) | Surrounding context cues per candidate edit and batch size for Pass 2. |
+| `--from-report PATH` | — | Load frozen Pass 1 edits from a saved `--report` JSON and run only Pass 2 (requires `--pass2-model`). |
+| `--replacements PATH` / `--rules-only` | — | Deterministic JSON regex ruleset (skip LLM with `--rules-only`). |
 | `--context PATH` / `--show NAME` | — | Show/episode context file (`.json` or `.txt`) / show title hint. |
 | `--nfo / --no-nfo` | enabled | Auto-load Kodi/tinyMediaManager `.nfo` metadata if present. |
 

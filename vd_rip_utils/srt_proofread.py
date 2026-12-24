@@ -72,6 +72,67 @@ RESPONSE_JSON_SCHEMA = {
 }
 
 
+PASS2_DIFF_SYSTEM_PROMPT = """You are a meticulous second-pass subtitle quality judge auditing edits proposed by an initial ASR proofreader.
+
+For each candidate edit, you are given surrounding read-only context cues, the [ORIGINAL] ASR text, the [PASS1] proposed text, and Pass 1's reason.
+
+DECISION RULES:
+1. Return action "keep" if Pass 1 fixed a genuine phonetic ASR/OCR error accurately without dropping words, pulling text from adjacent cues, or altering valid proper nouns/catchphrases/lyrics.
+2. Return action "revert" if Pass 1 made a false correction (e.g., changed a valid character/place name, broke a real song lyric or catchphrase, made unnecessary grammar/punctuation churn, or hallucinated unrelated words).
+3. Return action "revise" if Pass 1 identified a real error in the cue, but its replacement is flawed (e.g., dropped leading/trailing words, copied words from an adjacent cue, or picked the wrong spelling/word). Provide the COMPLETE corrected cue text in "text".
+4. Preserve speaker slang, stuttering, and character voice verbatim. Never move dialogue across cue boundaries.
+5. Return ONLY a JSON object matching this exact schema:
+   {"decisions": [{"id": <int>, "action": "keep" | "revert" | "revise", "text": "<complete text if revise, else empty string>", "reason": "<brief reason>"}]}
+"""
+
+PASS2_DIFF_JSON_SCHEMA = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "subtitle_proofread_pass2_decisions",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "decisions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "integer"},
+                            "action": {"type": "string", "enum": ["keep", "revert", "revise"]},
+                            "text": {"type": "string"},
+                            "reason": {"type": "string"},
+                        },
+                        "required": ["id", "action", "text", "reason"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["decisions"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+PASS2_FULL_SYSTEM_PROMPT = """You are a meticulous second-pass subtitle proofreader auditing an entire ASR transcript after an initial proofreader (Pass 1) has already proposed edits.
+
+In the [EDITABLE] section:
+- Cues untouched by Pass 1 appear as: [id] <text>
+- Cues modified by Pass 1 appear as: [id] ORIGINAL: <original ASR text> | PASS1: <Pass 1 proposed text>
+
+STRICT RULES:
+1. Review every Pass 1 edit skeptically:
+   - If Pass 1 made a mistake (corrupted a valid proper noun/lyric/catchphrase, dropped words, copied words from an adjacent cue, or did unnecessary stylistic polish), REVERT it by returning an edit for that ID with "text" set to the exact ORIGINAL text.
+   - If Pass 1 spotted a real error but its fix is partially wrong, return an edit for that ID with the corrected COMPLETE cue text.
+   - If Pass 1's edit is already accurate, do NOT return that ID.
+2. Also inspect untouched cues and return edits ONLY for clear phonetic ASR/OCR errors or proper-noun misspellings that Pass 1 missed.
+3. NEVER edit cues in [CONTEXT ONLY], NEVER paraphrase or modernize slang/catchphrases, and ALWAYS return the COMPLETE cue text without pulling text from or dropping text into adjacent cues.
+4. Return ONLY a JSON object with this exact schema:
+   {"edits": [{"id": <int>, "text": "<final complete cue text>", "reason": "<brief reason>"}]}
+   If Pass 1's output needs no changes, return: {"edits": []}
+"""
+
+
 @dataclasses.dataclass
 class ProposedEdit:
     cue_id: int
@@ -181,14 +242,14 @@ def format_context_block(ctx: dict, srt_path: Path, *, use_nfo: bool) -> str:
     return "\n".join(lines).strip()
 
 
-def _salvage_truncated_edits(raw: str) -> dict | None:
-    """Recover complete edit objects from a truncated JSON response (e.g., max_tokens or recitation filter)."""
-    m = re.search(r'"edits"\s*:\s*\[', raw)
+def _salvage_truncated_array(raw: str, key: str, required_keys: tuple[str, ...]) -> dict | None:
+    """Recover complete JSON objects from a truncated array response (e.g., max_tokens or recitation filter)."""
+    m = re.search(rf'"{re.escape(key)}"\s*:\s*\[', raw)
     if not m:
         return None
     decoder = json.JSONDecoder()
     pos = m.end()
-    edits: list[dict] = []
+    items: list[dict] = []
     n = len(raw)
     while pos < n:
         while pos < n and raw[pos] in " \t\r\n,":
@@ -201,13 +262,13 @@ def _salvage_truncated_edits(raw: str) -> dict | None:
             obj, end_pos = decoder.raw_decode(raw, pos)
         except json.JSONDecodeError:
             break
-        if isinstance(obj, dict) and "id" in obj and "text" in obj:
-            edits.append(obj)
+        if isinstance(obj, dict) and all(k in obj for k in required_keys):
+            items.append(obj)
         pos = end_pos
-    return {"edits": edits} if edits else None
+    return {key: items} if items else None
 
 
-def extract_json_object(raw: str) -> dict:
+def extract_json_object(raw: str, *, salvage_key: str = "edits") -> dict:
     """Extract a JSON object from an LLM response (handling optional ```json fences and truncation)."""
     s = raw.strip()
     if s.startswith("```"):
@@ -229,7 +290,8 @@ def extract_json_object(raw: str) -> dict:
                 return obj
         except json.JSONDecodeError:
             pass
-    salvaged = _salvage_truncated_edits(s)
+    req_keys = ("id", "action") if salvage_key == "decisions" else ("id", "text")
+    salvaged = _salvage_truncated_array(s, salvage_key, req_keys)
     if salvaged is not None:
         return salvaged
     raise ValueError(f"Model did not return a valid JSON object: {raw[:200]!r}")
@@ -244,6 +306,9 @@ def call_openai_compatible(
     user_prompt: str,
     temperature: float | None,
     timeout: float,
+    reasoning_effort: str | None = None,
+    response_schema: dict | None = None,
+    salvage_key: str = "edits",
     compat_state: dict | None = None,
     usage_out: dict | None = None,
 ) -> dict:
@@ -254,6 +319,7 @@ def call_openai_compatible(
         headers["Authorization"] = f"Bearer {api_key}"
 
     state = compat_state if compat_state is not None else {}
+    schema = response_schema if response_schema is not None else RESPONSE_JSON_SCHEMA
 
     def _build_payload() -> dict:
         body: dict = {
@@ -265,9 +331,11 @@ def call_openai_compatible(
         }
         if temperature is not None and not state.get("omit_temperature"):
             body["temperature"] = temperature
+        if reasoning_effort and not state.get("omit_reasoning_effort"):
+            body["reasoning_effort"] = reasoning_effort
         rf_mode = state.get("response_format_mode", "json_schema")
         if rf_mode == "json_schema":
-            body["response_format"] = RESPONSE_JSON_SCHEMA
+            body["response_format"] = schema
         elif rf_mode == "json_object":
             body["response_format"] = {"type": "json_object"}
         return body
@@ -285,17 +353,27 @@ def call_openai_compatible(
     last_parse_err: Exception | None = None
     for parse_attempt in range(2):
         resp_json: dict | None = None
-        for _ in range(5):
+        for _ in range(6):
             payload = _build_payload()
             try:
                 resp_json = _post(payload)
                 break
             except urllib.error.HTTPError as err:
                 body_txt = err.read().decode("utf-8", errors="replace")[:500]
+                body_low = body_txt.lower()
                 # Retry cleanly when models/servers reject optional parameters
                 if err.code in (400, 422):
-                    if "temperature" in payload and "temperature" in body_txt.lower():
+                    if "temperature" in payload and "temperature" in body_low:
                         state["omit_temperature"] = True
+                        continue
+                    if "reasoning_effort" in payload and (
+                        "reasoning_effort" in body_low or "reasoning" in body_low or "thinking" in body_low
+                    ):
+                        state["omit_reasoning_effort"] = True
+                        print(
+                            f"Warning: {model} rejected reasoning_effort={reasoning_effort!r}; retrying without it.",
+                            file=sys.stderr,
+                        )
                         continue
                     rf_mode = state.get("response_format_mode", "json_schema")
                     if "response_format" in payload and rf_mode == "json_schema":
@@ -325,7 +403,7 @@ def call_openai_compatible(
             raise RuntimeError(f"Empty choices in response from {url}")
         content = choices[0].get("message", {}).get("content", "")
         try:
-            return extract_json_object(content)
+            return extract_json_object(content, salvage_key=salvage_key)
         except (ValueError, json.JSONDecodeError) as exc:
             last_parse_err = exc
             if parse_attempt == 0:
@@ -338,8 +416,26 @@ def change_ratio(old: str, new: str) -> float:
     return 1.0 - difflib.SequenceMatcher(None, old.lower(), new.lower()).ratio()
 
 
-def edit_violates_guardrails(orig_text: str, new_text: str, max_change_ratio: float | None) -> bool:
-    """Return True if an LLM edit looks like a paraphrase, line-shift, or fragment truncation."""
+def _norm_tokens(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9']+", text.lower())
+
+
+def _contains_subseq(haystack: list[str], needle: list[str]) -> bool:
+    if not needle or len(needle) > len(haystack):
+        return False
+    m = len(needle)
+    return any(haystack[i : i + m] == needle for i in range(len(haystack) - m + 1))
+
+
+def edit_violates_guardrails(
+    orig_text: str,
+    new_text: str,
+    max_change_ratio: float | None,
+    *,
+    prev_text: str | None = None,
+    next_text: str | None = None,
+) -> bool:
+    """Return True if an LLM edit looks like a paraphrase, boundary copy, edge drop, or fragment truncation."""
     if max_change_ratio is None:
         return False
     orig_words = orig_text.split()
@@ -361,6 +457,33 @@ def edit_violates_guardrails(orig_text: str, new_text: str, max_change_ratio: fl
         return True
     if 2 <= n_orig <= 3 and ratio > max(max_change_ratio, 0.55):
         return True
+
+    orig_toks = _norm_tokens(orig_text)
+    new_toks = _norm_tokens(new_text)
+
+    # Reject copying a >=3-word prefix from prev_text or suffix from next_text that wasn't in orig_text
+    if len(new_toks) >= len(orig_toks) + 2 and len(new_toks) >= 3:
+        if prev_text:
+            prev_toks = _norm_tokens(prev_text)
+            head = new_toks[:3]
+            if _contains_subseq(prev_toks, head) and not _contains_subseq(orig_toks, head):
+                return True
+        if next_text:
+            next_toks = _norm_tokens(next_text)
+            tail = new_toks[-3:]
+            if _contains_subseq(next_toks, tail) and not _contains_subseq(orig_toks, tail):
+                return True
+
+    # Reject dropping >=3 contiguous untouched words from the very start or end of a >=6-word cue
+    if len(orig_toks) >= 6 and len(orig_toks) - len(new_toks) >= 3:
+        opcodes = difflib.SequenceMatcher(None, orig_toks, new_toks).get_opcodes()
+        if opcodes:
+            first_tag, i1, i2, j1, j2 = opcodes[0]
+            if first_tag == "delete" and i1 == 0 and (i2 - i1) >= 3:
+                return True
+            last_tag, i1, i2, j1, j2 = opcodes[-1]
+            if last_tag == "delete" and i2 == len(orig_toks) and (i2 - i1) >= 3:
+                return True
 
     return False
 
@@ -404,6 +527,7 @@ def proofread_cues_with_llm(
     temperature: float | None,
     timeout: float,
     max_change_ratio: float | None,
+    reasoning_effort: str | None = None,
     compat_state: dict | None = None,
     usage_out: dict | None = None,
 ) -> tuple[list[ProposedEdit], int]:
@@ -412,6 +536,7 @@ def proofread_cues_with_llm(
     rejected = 0
     seen_ids: set[int] = set()
     cue_by_id = {c.index: c for c in cues}
+    pos_by_id = {c.index: i for i, c in enumerate(cues)}
     state = compat_state if compat_state is not None else {}
 
     for start_idx in range(0, len(cues), chunk_size):
@@ -427,6 +552,7 @@ def proofread_cues_with_llm(
             user_prompt=user_prompt,
             temperature=temperature,
             timeout=timeout,
+            reasoning_effort=reasoning_effort,
             compat_state=state,
             usage_out=usage_out,
         )
@@ -453,8 +579,18 @@ def proofread_cues_with_llm(
             if new_text == orig_cue.text:
                 continue
 
-            # Guardrail: reject paraphrases, adjacent-line shifts, and fragment truncations
-            if edit_violates_guardrails(orig_cue.text, new_text, max_change_ratio):
+            pos = pos_by_id[cid]
+            prev_text = cues[pos - 1].text if pos > 0 else None
+            next_text = cues[pos + 1].text if pos + 1 < len(cues) else None
+
+            # Guardrail: reject paraphrases, adjacent-line shifts/copies, edge drops, and truncations
+            if edit_violates_guardrails(
+                orig_cue.text,
+                new_text,
+                max_change_ratio,
+                prev_text=prev_text,
+                next_text=next_text,
+            ):
                 rejected += 1
                 continue
 
@@ -471,6 +607,327 @@ def proofread_cues_with_llm(
                 )
             )
     return proposed, rejected
+
+
+def build_pass2_diff_prompt(
+    orig_cues: list[SrtCue],
+    pos_by_id: dict[int, int],
+    batch_edits: list[ProposedEdit],
+    context_window: int,
+    context_block: str,
+) -> str:
+    sections: list[str] = []
+    if context_block:
+        sections.append(f"SHOW & EPISODE CONTEXT:\n{context_block}")
+
+    blocks: list[str] = []
+    for edit in batch_edits:
+        pos = pos_by_id[edit.cue_id]
+        lines = [f"--- CANDIDATE CUE #{edit.cue_id} ---"]
+        pre_start = max(0, pos - context_window)
+        for c in orig_cues[pre_start:pos]:
+            lines.append(f"  [CONTEXT {c.index}] {c.text}")
+        lines.append(f"  [ORIGINAL {edit.cue_id}] {edit.old_text}")
+        lines.append(f"  [PASS1    {edit.cue_id}] {edit.new_text}")
+        lines.append(f"  [PASS1 REASON] {edit.reason}")
+        post_end = min(len(orig_cues), pos + 1 + context_window)
+        for c in orig_cues[pos + 1 : post_end]:
+            lines.append(f"  [CONTEXT {c.index}] {c.text}")
+        blocks.append("\n".join(lines))
+
+    sections.append("[CANDIDATE EDITS TO AUDIT]\n" + "\n\n".join(blocks))
+    return "\n\n".join(sections)
+
+
+def review_edits_with_pass2_diff(
+    orig_cues: list[SrtCue],
+    pass1_edits: list[ProposedEdit],
+    *,
+    context_block: str,
+    api_base: str,
+    api_key: str | None,
+    model: str,
+    chunk_size: int,
+    context_window: int,
+    temperature: float | None,
+    timeout: float,
+    max_change_ratio: float | None,
+    reasoning_effort: str | None = None,
+    compat_state: dict | None = None,
+    usage_out: dict | None = None,
+) -> tuple[list[ProposedEdit], dict[str, int]]:
+    """Pass 2 (diff/judge mode): audit Pass 1's proposed edits with keep/revert/revise decisions."""
+    stats = {"kept": 0, "reverted": 0, "revised": 0, "rejected": 0}
+    if not pass1_edits:
+        return [], stats
+
+    pos_by_id = {c.index: i for i, c in enumerate(orig_cues)}
+    orig_by_id = {c.index: c for c in orig_cues}
+    state = compat_state if compat_state is not None else {}
+    decisions_by_id: dict[int, dict] = {}
+
+    for start_idx in range(0, len(pass1_edits), chunk_size):
+        batch = pass1_edits[start_idx : start_idx + chunk_size]
+        allowed_ids = {e.cue_id for e in batch}
+        user_prompt = build_pass2_diff_prompt(orig_cues, pos_by_id, batch, context_window, context_block)
+        result = call_openai_compatible(
+            api_base=api_base,
+            api_key=api_key,
+            model=model,
+            system_prompt=PASS2_DIFF_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            timeout=timeout,
+            reasoning_effort=reasoning_effort,
+            response_schema=PASS2_DIFF_JSON_SCHEMA,
+            salvage_key="decisions",
+            compat_state=state,
+            usage_out=usage_out,
+        )
+        raw_decisions = result.get("decisions", [])
+        if not isinstance(raw_decisions, list):
+            continue
+        for item in raw_decisions:
+            if not isinstance(item, dict):
+                stats["rejected"] += 1
+                continue
+            try:
+                cid = int(item["id"])
+                action = str(item["action"]).strip().lower()
+            except (KeyError, TypeError, ValueError):
+                stats["rejected"] += 1
+                continue
+            if cid not in allowed_ids or cid in decisions_by_id or action not in ("keep", "revert", "revise"):
+                stats["rejected"] += 1
+                continue
+            decisions_by_id[cid] = {
+                "action": action,
+                "text": str(item.get("text", "")).strip(),
+                "reason": str(item.get("reason", "")).strip(),
+            }
+
+    reviewed: list[ProposedEdit] = []
+    for edit in pass1_edits:
+        dec = decisions_by_id.get(edit.cue_id)
+        if dec is None or dec["action"] == "keep":
+            stats["kept"] += 1
+            reviewed.append(edit)
+            continue
+        if dec["action"] == "revert":
+            stats["reverted"] += 1
+            continue
+        # action == "revise"
+        new_text = dec["text"]
+        orig_cue = orig_by_id[edit.cue_id]
+        if not new_text or new_text == edit.new_text:
+            stats["kept"] += 1
+            reviewed.append(edit)
+            continue
+        if new_text == orig_cue.text:
+            stats["reverted"] += 1
+            continue
+        pos = pos_by_id[edit.cue_id]
+        prev_text = orig_cues[pos - 1].text if pos > 0 else None
+        next_text = orig_cues[pos + 1].text if pos + 1 < len(orig_cues) else None
+        if edit_violates_guardrails(
+            orig_cue.text,
+            new_text,
+            max_change_ratio,
+            prev_text=prev_text,
+            next_text=next_text,
+        ):
+            stats["rejected"] += 1
+            stats["kept"] += 1
+            reviewed.append(edit)
+            continue
+        stats["revised"] += 1
+        p2_reason = dec["reason"] or "pass2 revision"
+        reviewed.append(
+            dataclasses.replace(
+                edit,
+                new_text=new_text,
+                reason=f"{edit.reason}; pass2: {p2_reason}",
+                source=f"{edit.source}+pass2",
+            )
+        )
+    return reviewed, stats
+
+
+def build_pass2_full_chunk_prompt(
+    orig_cues: list[SrtCue],
+    pass1_by_id: dict[int, ProposedEdit],
+    start_idx: int,
+    end_idx: int,
+    overlap: int,
+    context_block: str,
+) -> str:
+    sections: list[str] = []
+    if context_block:
+        sections.append(f"SHOW & EPISODE CONTEXT:\n{context_block}")
+
+    def _fmt_ctx(c: SrtCue) -> str:
+        e = pass1_by_id.get(c.index)
+        return f"[{c.index}] {e.new_text if e else c.text}"
+
+    def _fmt_edit(c: SrtCue) -> str:
+        e = pass1_by_id.get(c.index)
+        if e is not None:
+            return f"[{c.index}] ORIGINAL: {c.text} | PASS1: {e.new_text}"
+        return f"[{c.index}] {c.text}"
+
+    pre_start = max(0, start_idx - overlap)
+    if pre_start < start_idx:
+        sections.append("[CONTEXT ONLY - DO NOT EDIT]\n" + "\n".join(_fmt_ctx(c) for c in orig_cues[pre_start:start_idx]))
+
+    sections.append(
+        "[EDITABLE - RETURN JSON EDITS ONLY FOR CUES THAT NEED REVERTING, REVISING, OR MISSED FIXES]\n"
+        + "\n".join(_fmt_edit(c) for c in orig_cues[start_idx:end_idx])
+    )
+
+    post_end = min(len(orig_cues), end_idx + overlap)
+    if end_idx < post_end:
+        sections.append("[CONTEXT ONLY - DO NOT EDIT]\n" + "\n".join(_fmt_ctx(c) for c in orig_cues[end_idx:post_end]))
+
+    return "\n\n".join(sections)
+
+
+def review_cues_with_pass2_full(
+    orig_cues: list[SrtCue],
+    pass1_edits: list[ProposedEdit],
+    *,
+    context_block: str,
+    api_base: str,
+    api_key: str | None,
+    model: str,
+    chunk_size: int,
+    overlap: int,
+    temperature: float | None,
+    timeout: float,
+    max_change_ratio: float | None,
+    reasoning_effort: str | None = None,
+    compat_state: dict | None = None,
+    usage_out: dict | None = None,
+) -> tuple[list[ProposedEdit], dict[str, int]]:
+    """Pass 2 (full mode): audit entire episode with Pass 1 diffs inline (revert, revise, or add missed fixes)."""
+    stats = {"kept": 0, "reverted": 0, "revised": 0, "added": 0, "rejected": 0}
+    pass1_by_id = {e.cue_id: e for e in pass1_edits}
+    orig_by_id = {c.index: c for c in orig_cues}
+    pos_by_id = {c.index: i for i, c in enumerate(orig_cues)}
+    state = compat_state if compat_state is not None else {}
+
+    final_by_id: dict[int, ProposedEdit] = dict(pass1_by_id)
+    seen_p2_ids: set[int] = set()
+
+    for start_idx in range(0, len(orig_cues), chunk_size):
+        end_idx = min(len(orig_cues), start_idx + chunk_size)
+        allowed_ids = {c.index for c in orig_cues[start_idx:end_idx]}
+        user_prompt = build_pass2_full_chunk_prompt(orig_cues, pass1_by_id, start_idx, end_idx, overlap, context_block)
+        result = call_openai_compatible(
+            api_base=api_base,
+            api_key=api_key,
+            model=model,
+            system_prompt=PASS2_FULL_SYSTEM_PROMPT,
+            user_prompt=user_prompt,
+            temperature=temperature,
+            timeout=timeout,
+            reasoning_effort=reasoning_effort,
+            compat_state=state,
+            usage_out=usage_out,
+        )
+        raw_edits = result.get("edits", [])
+        if not isinstance(raw_edits, list):
+            continue
+
+        for item in raw_edits:
+            if not isinstance(item, dict):
+                stats["rejected"] += 1
+                continue
+            try:
+                cid = int(item["id"])
+                new_text = str(item["text"]).strip()
+            except (KeyError, TypeError, ValueError):
+                stats["rejected"] += 1
+                continue
+            reason = str(item.get("reason", "")).strip() or "pass2 audit"
+
+            if cid not in allowed_ids or cid in seen_p2_ids or not new_text:
+                stats["rejected"] += 1
+                continue
+            orig_cue = orig_by_id[cid]
+            p1_edit = pass1_by_id.get(cid)
+            current_text = p1_edit.new_text if p1_edit else orig_cue.text
+            if new_text == current_text:
+                continue
+
+            seen_p2_ids.add(cid)
+
+            # Explicit revert to original ASR text (always allowed without guardrails)
+            if new_text == orig_cue.text:
+                if cid in final_by_id:
+                    del final_by_id[cid]
+                    stats["reverted"] += 1
+                continue
+
+            pos = pos_by_id[cid]
+            prev_text = orig_cues[pos - 1].text if pos > 0 else None
+            next_text = orig_cues[pos + 1].text if pos + 1 < len(orig_cues) else None
+            if edit_violates_guardrails(
+                orig_cue.text,
+                new_text,
+                max_change_ratio,
+                prev_text=prev_text,
+                next_text=next_text,
+            ):
+                stats["rejected"] += 1
+                continue
+
+            if p1_edit is not None:
+                stats["revised"] += 1
+                final_by_id[cid] = dataclasses.replace(
+                    p1_edit,
+                    new_text=new_text,
+                    reason=f"{p1_edit.reason}; pass2: {reason}",
+                    source=f"{p1_edit.source}+pass2",
+                )
+            else:
+                stats["added"] += 1
+                final_by_id[cid] = ProposedEdit(
+                    cue_id=cid,
+                    start_sec=orig_cue.start_sec,
+                    end_sec=orig_cue.end_sec,
+                    old_text=orig_cue.text,
+                    new_text=new_text,
+                    reason=reason,
+                    source="pass2",
+                )
+
+    # Count Pass-1 edits that survived unchanged
+    for cid, p1_edit in pass1_by_id.items():
+        cur = final_by_id.get(cid)
+        if cur is not None and cur.new_text == p1_edit.new_text:
+            stats["kept"] += 1
+
+    reviewed = [e for _, e in sorted(final_by_id.items())]
+    return reviewed, stats
+
+
+def load_pass1_report(report_path: Path) -> tuple[dict[str, list[dict]], dict[str, list[dict]]]:
+    """Load frozen Pass-1 edits from a --report JSON file, indexed by resolved path and basename."""
+    raw = json.loads(report_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError(f"{report_path}: report JSON must be a list of file entries")
+    by_full: dict[str, list[dict]] = {}
+    by_name: dict[str, list[dict]] = {}
+    for entry in raw:
+        if not isinstance(entry, dict) or "file" not in entry:
+            continue
+        edits = entry.get("edits") or []
+        if not isinstance(edits, list):
+            continue
+        fp = str(Path(entry["file"]).expanduser().resolve())
+        by_full[fp] = edits
+        by_name[Path(entry["file"]).name] = edits
+    return by_full, by_name
 
 
 def interactive_review(edits: list[ProposedEdit], filename: str) -> list[ProposedEdit]:
@@ -641,14 +1098,70 @@ def build_parser() -> argparse.ArgumentParser:
     llm_grp.add_argument("--chunk-size", type=int, default=60, help="Editable cues per LLM request.")
     llm_grp.add_argument("--overlap", type=int, default=5, help="Read-only context cues before/after each chunk.")
     llm_grp.add_argument("--temperature", type=float, default=0.0, help="Sampling temperature.")
+    llm_grp.add_argument(
+        "--reasoning-effort",
+        default=None,
+        help="Optional reasoning_effort sent to reasoning models (e.g., none, minimal, low, medium, high, xhigh, max; env/.env: SRT_PROOFREAD_REASONING_EFFORT).",
+    )
     llm_grp.add_argument("--timeout", type=float, default=120.0, help="HTTP request timeout in seconds.")
     llm_grp.add_argument(
         "--max-change-ratio",
         type=float,
         default=0.50,
-        help="Reject LLM edits changing more than this fraction of a cue, plus fragment truncations and adjacent-line expansions.",
+        help="Reject LLM edits changing more than this fraction of a cue, plus fragment truncations, edge word drops, and adjacent-cue copies.",
     )
     llm_grp.add_argument("--allow-large-edits", action="store_true", help="Disable the --max-change-ratio guardrail.")
+
+    p2_grp = p.add_argument_group("Optional second-pass judge / audit")
+    p2_grp.add_argument(
+        "--pass2-model",
+        default=None,
+        help="Model name for an optional second pass to audit Pass 1 edits (env/.env: SRT_PROOFREAD_PASS2_MODEL). Frontier or cross-family models work best as judges.",
+    )
+    p2_grp.add_argument(
+        "--pass2-mode",
+        choices=("diff", "full"),
+        default="diff",
+        help="Pass 2 scope: 'diff' audits only Pass 1's candidate edits with surrounding context (cheap, precision-focused); 'full' audits the whole transcript with Pass 1 diffs inline (precision + recall).",
+    )
+    p2_grp.add_argument(
+        "--pass2-api-base",
+        default=None,
+        help="OpenAI-compatible base URL for Pass 2 (env/.env: SRT_PROOFREAD_PASS2_API_BASE; defaults to --api-base).",
+    )
+    p2_grp.add_argument(
+        "--pass2-api-key-env",
+        default=None,
+        help="Environment / .env variable holding Pass 2's API bearer token (defaults to --api-key-env).",
+    )
+    p2_grp.add_argument(
+        "--pass2-reasoning-effort",
+        default=None,
+        help="Optional reasoning_effort for Pass 2 (e.g., high, xhigh, max; env/.env: SRT_PROOFREAD_PASS2_REASONING_EFFORT).",
+    )
+    p2_grp.add_argument(
+        "--pass2-temperature",
+        type=float,
+        default=None,
+        help="Sampling temperature for Pass 2 (defaults to --temperature).",
+    )
+    p2_grp.add_argument(
+        "--pass2-context",
+        type=int,
+        default=3,
+        help="Read-only context cues shown before/after each Pass 1 candidate edit in --pass2-mode diff.",
+    )
+    p2_grp.add_argument(
+        "--pass2-chunk-size",
+        type=int,
+        default=None,
+        help="Batch size for Pass 2 (defaults to 40 candidate edits in 'diff' mode, or --chunk-size in 'full' mode).",
+    )
+    p2_grp.add_argument(
+        "--from-report",
+        default=None,
+        help="Load frozen Pass 1 edits from a saved --report JSON file and run only Pass 2 (requires --pass2-model).",
+    )
 
     ctx_grp = p.add_argument_group("Context & deterministic rules")
     ctx_grp.add_argument("--replacements", default=None, help="JSON regex ruleset applied in Pass 1 before the LLM.")
@@ -698,11 +1211,27 @@ def main(argv: list[str] | None = None) -> int:
     api_base = args.api_base or _get_env("SRT_PROOFREAD_API_BASE") or "http://localhost:8080/v1"
     model = args.model or _get_env("SRT_PROOFREAD_MODEL") or "local"
     api_key = _get_env(args.api_key_env)
+    reasoning_effort = args.reasoning_effort or _get_env("SRT_PROOFREAD_REASONING_EFFORT")
     max_ratio = None if args.allow_large_edits else args.max_change_ratio
+
+    pass2_model = args.pass2_model or _get_env("SRT_PROOFREAD_PASS2_MODEL")
+    pass2_api_base = args.pass2_api_base or _get_env("SRT_PROOFREAD_PASS2_API_BASE") or api_base
+    pass2_api_key = _get_env(args.pass2_api_key_env) if args.pass2_api_key_env else api_key
+    pass2_reasoning_effort = args.pass2_reasoning_effort or _get_env("SRT_PROOFREAD_PASS2_REASONING_EFFORT")
+    pass2_temperature = args.pass2_temperature if args.pass2_temperature is not None else args.temperature
+
+    if args.from_report and not pass2_model:
+        parser.error("--from-report requires --pass2-model (or SRT_PROOFREAD_PASS2_MODEL)")
+
+    frozen_by_full: dict[str, list[dict]] = {}
+    frozen_by_name: dict[str, list[dict]] = {}
+    if args.from_report:
+        frozen_by_full, frozen_by_name = load_pass1_report(Path(args.from_report).expanduser().resolve())
 
     out_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else None
     report_entries: list[dict] = []
     compat_state: dict = {}
+    pass2_compat_state: dict = {}
     total_edits = 0
     failed = 0
 
@@ -710,52 +1239,79 @@ def main(argv: list[str] | None = None) -> int:
         label = f"[{idx}/{len(srts)}] {rel_path}"
         t_start = time.monotonic()
         file_usage: dict = {}
+        pass2_usage: dict = {}
+        pass2_stats: dict[str, int] | None = None
+        pass2_elapsed: float | None = None
         try:
             orig_cues = parse_srt(srt_path)
+            orig_by_id = {c.index: c for c in orig_cues}
             working_cues = [dataclasses.replace(c) for c in orig_cues]
             edits_for_file: list[ProposedEdit] = []
+            rejected = 0
+            ctx_block = format_context_block(ctx_data, srt_path, use_nfo=args.nfo)
 
-            # Pass 1: Deterministic JSON regex rules
-            if rules:
-                for cue in working_cues:
-                    updated = apply_replacement_rules(cue.text, cue.start_sec, rules)
-                    if updated and updated != cue.text:
+            if args.from_report:
+                raw_frozen = frozen_by_full.get(str(srt_path.resolve()))
+                if raw_frozen is None:
+                    raw_frozen = frozen_by_name.get(srt_path.name, [])
+                for item in raw_frozen:
+                    cid = int(item["cue_id"])
+                    if cid not in orig_by_id:
+                        continue
+                    orig_cue = orig_by_id[cid]
+                    new_text = str(item["new_text"])
+                    if new_text != orig_cue.text:
                         edits_for_file.append(
                             ProposedEdit(
-                                cue_id=cue.index,
-                                start_sec=cue.start_sec,
-                                end_sec=cue.end_sec,
-                                old_text=cue.text,
-                                new_text=updated,
-                                reason="deterministic rule",
-                                source="rules",
+                                cue_id=cid,
+                                start_sec=orig_cue.start_sec,
+                                end_sec=orig_cue.end_sec,
+                                old_text=orig_cue.text,
+                                new_text=new_text,
+                                reason=str(item.get("reason", "pass1")),
+                                source=str(item.get("source", "llm")),
                             )
                         )
-                        cue.text = updated
+            else:
+                # Pass 1a: Deterministic JSON regex rules
+                if rules:
+                    for cue in working_cues:
+                        updated = apply_replacement_rules(cue.text, cue.start_sec, rules)
+                        if updated and updated != cue.text:
+                            edits_for_file.append(
+                                ProposedEdit(
+                                    cue_id=cue.index,
+                                    start_sec=cue.start_sec,
+                                    end_sec=cue.end_sec,
+                                    old_text=cue.text,
+                                    new_text=updated,
+                                    reason="deterministic rule",
+                                    source="rules",
+                                )
+                            )
+                            cue.text = updated
 
-            # Pass 2: OpenAI-compatible LLM sparse-patch proofreading
-            rejected = 0
-            if not args.rules_only:
-                ctx_block = format_context_block(ctx_data, srt_path, use_nfo=args.nfo)
-                llm_edits, rejected = proofread_cues_with_llm(
-                    working_cues,
-                    context_block=ctx_block,
-                    api_base=api_base,
-                    api_key=api_key,
-                    model=model,
-                    chunk_size=args.chunk_size,
-                    overlap=args.overlap,
-                    temperature=args.temperature,
-                    timeout=args.timeout,
-                    max_change_ratio=max_ratio,
-                    compat_state=compat_state,
-                    usage_out=file_usage,
-                )
-                edits_for_file.extend(llm_edits)
+                # Pass 1b: OpenAI-compatible LLM sparse-patch proofreading
+                if not args.rules_only:
+                    llm_edits, rejected = proofread_cues_with_llm(
+                        working_cues,
+                        context_block=ctx_block,
+                        api_base=api_base,
+                        api_key=api_key,
+                        model=model,
+                        chunk_size=args.chunk_size,
+                        overlap=args.overlap,
+                        temperature=args.temperature,
+                        timeout=args.timeout,
+                        max_change_ratio=max_ratio,
+                        reasoning_effort=reasoning_effort,
+                        compat_state=compat_state,
+                        usage_out=file_usage,
+                    )
+                    edits_for_file.extend(llm_edits)
 
-            # Merge edits on the same cue ID against original text for clean review
+            # Merge Pass 1 edits on the same cue ID against original text
             merged_by_id: dict[int, ProposedEdit] = {}
-            orig_by_id = {c.index: c for c in orig_cues}
             for e in edits_for_file:
                 if e.cue_id in merged_by_id:
                     prev = merged_by_id[e.cue_id]
@@ -770,14 +1326,57 @@ def main(argv: list[str] | None = None) -> int:
                     )
                 else:
                     merged_by_id[e.cue_id] = e
-            final_edits = [
+            pass1_edits = [
                 e for _, e in sorted(merged_by_id.items()) if e.new_text != orig_by_id[e.cue_id].text
             ]
+            final_edits = pass1_edits
+
+            # Optional Pass 2: judge / audit Pass 1 output
+            if pass2_model:
+                t_p2 = time.monotonic()
+                if args.pass2_mode == "diff":
+                    p2_chunk = args.pass2_chunk_size or 40
+                    final_edits, pass2_stats = review_edits_with_pass2_diff(
+                        orig_cues,
+                        pass1_edits,
+                        context_block=ctx_block,
+                        api_base=pass2_api_base,
+                        api_key=pass2_api_key,
+                        model=pass2_model,
+                        chunk_size=p2_chunk,
+                        context_window=args.pass2_context,
+                        temperature=pass2_temperature,
+                        timeout=args.timeout,
+                        max_change_ratio=max_ratio,
+                        reasoning_effort=pass2_reasoning_effort,
+                        compat_state=pass2_compat_state,
+                        usage_out=pass2_usage,
+                    )
+                else:
+                    p2_chunk = args.pass2_chunk_size or args.chunk_size
+                    final_edits, pass2_stats = review_cues_with_pass2_full(
+                        orig_cues,
+                        pass1_edits,
+                        context_block=ctx_block,
+                        api_base=pass2_api_base,
+                        api_key=pass2_api_key,
+                        model=pass2_model,
+                        chunk_size=p2_chunk,
+                        overlap=args.overlap,
+                        temperature=pass2_temperature,
+                        timeout=args.timeout,
+                        max_change_ratio=max_ratio,
+                        reasoning_effort=pass2_reasoning_effort,
+                        compat_state=pass2_compat_state,
+                        usage_out=pass2_usage,
+                    )
+                pass2_elapsed = round(time.monotonic() - t_p2, 3)
 
             def _make_report_entry() -> dict:
-                entry = {
+                entry: dict = {
                     "file": str(srt_path),
-                    "model": None if args.rules_only else model,
+                    "model": None if (args.rules_only or args.from_report) else model,
+                    "reasoning_effort": None if (args.rules_only or args.from_report) else reasoning_effort,
                     "cue_count": len(orig_cues),
                     "edits": [dataclasses.asdict(e) for e in final_edits],
                     "rejected": rejected,
@@ -785,12 +1384,33 @@ def main(argv: list[str] | None = None) -> int:
                 }
                 if file_usage:
                     entry["usage"] = file_usage
+                if pass2_model:
+                    entry["pass1_edits"] = [dataclasses.asdict(e) for e in pass1_edits]
+                    entry["pass2_model"] = pass2_model
+                    entry["pass2_mode"] = args.pass2_mode
+                    entry["pass2_reasoning_effort"] = pass2_reasoning_effort
+                    entry["pass2_stats"] = pass2_stats
+                    entry["pass2_elapsed_sec"] = pass2_elapsed
+                    if pass2_usage:
+                        entry["pass2_usage"] = pass2_usage
                 return entry
+
+            def _pass2_note() -> str:
+                if not pass2_stats:
+                    return ""
+                parts = [f"kept={pass2_stats['kept']}", f"reverted={pass2_stats['reverted']}", f"revised={pass2_stats['revised']}"]
+                if "added" in pass2_stats:
+                    parts.append(f"added={pass2_stats['added']}")
+                if pass2_stats.get("rejected"):
+                    parts.append(f"rejected={pass2_stats['rejected']}")
+                return f"pass2({args.pass2_mode}): " + ", ".join(parts)
 
             if args.diff:
                 print_edits_diff(final_edits, label)
                 if rejected:
                     print(f"  (guardrails rejected {rejected} invalid/oversized LLM edit(s))")
+                if pass2_stats:
+                    print(f"  ({_pass2_note()})")
                 if args.report:
                     report_entries.append(_make_report_entry())
                 continue
@@ -808,6 +1428,8 @@ def main(argv: list[str] | None = None) -> int:
                     print_edits_diff(final_edits, label, stream=sys.stderr)
                     if rejected:
                         print(f"  (guardrails rejected {rejected} invalid/oversized LLM edit(s))", file=sys.stderr)
+                    if pass2_stats:
+                        print(f"  ({_pass2_note()})", file=sys.stderr)
                 total_edits += len(final_edits)
                 if args.report:
                     report_entries.append(_make_report_entry())
@@ -839,7 +1461,8 @@ def main(argv: list[str] | None = None) -> int:
 
             total_edits += len(final_edits)
             rej_note = f", rejected={rejected}" if rejected else ""
-            print(f"{label} | applied={len(final_edits)}{rej_note} -> {dest_note}", flush=True)
+            p2_note = f" | {_pass2_note()}" if pass2_stats else ""
+            print(f"{label} | applied={len(final_edits)}{rej_note}{p2_note} -> {dest_note}", flush=True)
 
             if args.report:
                 report_entries.append(_make_report_entry())

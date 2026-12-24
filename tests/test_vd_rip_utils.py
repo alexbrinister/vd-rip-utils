@@ -18,9 +18,13 @@ EXAMPLE_CONTEXT = REPO_ROOT / "examples" / "scooby_doo_context.json"
 
 class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
     response_edits = []
+    response_decisions = None
+    response_by_model = {}
     last_auth_header = None
+    last_requests = []
     reject_temperature = False
     reject_json_schema = False
+    reject_reasoning_effort = False
     request_count = 0
 
     def do_POST(self):
@@ -28,11 +32,26 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
         _MockOpenAIHandler.request_count += 1
         length = int(self.headers.get("Content-Length", "0"))
         req_body = json.loads(self.rfile.read(length).decode("utf-8"))
+        _MockOpenAIHandler.last_requests.append(req_body)
         if self.reject_temperature and "temperature" in req_body:
             err = {
                 "error": {
                     "message": "Unsupported value: 'temperature' does not support 0.0 with this model.",
                     "param": "temperature",
+                }
+            }
+            body = json.dumps(err).encode("utf-8")
+            self.send_response(400)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if self.reject_reasoning_effort and "reasoning_effort" in req_body:
+            err = {
+                "error": {
+                    "message": "Unsupported parameter: 'reasoning_effort' is not supported by this model.",
+                    "param": "reasoning_effort",
                 }
             }
             body = json.dumps(err).encode("utf-8")
@@ -51,6 +70,13 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        model_name = req_body.get("model", "")
+        if model_name in self.response_by_model:
+            content_obj = self.response_by_model[model_name]
+        elif self.response_decisions is not None:
+            content_obj = {"decisions": self.response_decisions}
+        else:
+            content_obj = {"edits": self.response_edits}
         payload = {
             "id": "chatcmpl-test",
             "object": "chat.completion",
@@ -59,7 +85,7 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                     "index": 0,
                     "message": {
                         "role": "assistant",
-                        "content": json.dumps({"edits": self.response_edits}),
+                        "content": json.dumps(content_obj),
                     },
                     "finish_reason": "stop",
                 }
@@ -217,6 +243,48 @@ class TestSrtProofread(unittest.TestCase):
         )
         self.assertTrue(
             srt_proofread.edit_violates_guardrails("Time, Elmo.", "I'll get it, Scooby.", 0.50)
+        )
+        # Adjacent-cue prefix/suffix copy MUST be rejected
+        self.assertTrue(
+            srt_proofread.edit_violates_guardrails(
+                "Cutler was storing extra scuba tanks in the graveyard of the ship.",
+                "That night on the beach, Cutler was storing extra scuba tanks in the graveyard of the ships.",
+                0.50,
+                prev_text="That night on the beach,",
+            )
+        )
+        self.assertTrue(
+            srt_proofread.edit_violates_guardrails(
+                "not only was Anka the most feared ruler of ancient Egypt,",
+                "Here, according to the professor's research, not only was Ankha the most feared ruler of ancient Egypt,",
+                0.50,
+                prev_text="Here, according to the professor's research,",
+            )
+        )
+        # Contiguous leading/trailing edge word drops (>=3 words) MUST be rejected
+        self.assertTrue(
+            srt_proofread.edit_violates_guardrails(
+                "this mystery but how simple and with just a few things that pseudo armor and crossbow",
+                "Simple. And with just a few things: that suit of armor and crossbow,",
+                0.50,
+            )
+        )
+        self.assertTrue(
+            srt_proofread.edit_violates_guardrails(
+                "and all wet you were in a trance we had to wake you up where's freddy freddy we were in the",
+                "and all wet you were in a trance we had to wake you up where's Freddy",
+                0.50,
+            )
+        )
+        # Legitimate phonetic replacement on a long cue with context still passes
+        self.assertFalse(
+            srt_proofread.edit_violates_guardrails(
+                "this mystery but how simple and with just a few things that pseudo armor and crossbow",
+                "this mystery but how simple and with just a few things that suit of armor and crossbow",
+                0.50,
+                prev_text="well if we're ever going to solve",
+                next_text="That cannonball in Old Spring",
+            )
         )
 
     def test_dotenv_parsing_and_auth_header(self):
@@ -392,6 +460,230 @@ class TestSrtProofread(unittest.TestCase):
         self.assertEqual(len(obj["edits"]), 1)
         self.assertEqual(obj["edits"][0]["id"], 10)
         self.assertEqual(obj["edits"][0]["text"], "Oh, Velma!")
+
+        truncated_dec = (
+            '{"decisions":['
+            '{"id":10,"action":"keep","text":"","reason":"valid fix"},'
+            '{"id":20,"action":"revise","text":"Cut off mid'
+        )
+        obj_dec = srt_proofread.extract_json_object(truncated_dec, salvage_key="decisions")
+        self.assertEqual(len(obj_dec["decisions"]), 1)
+        self.assertEqual(obj_dec["decisions"][0]["action"], "keep")
+
+    def test_reasoning_effort_payload_and_fallback(self):
+        _MockOpenAIHandler.response_edits = [{"id": 1, "text": "Oh, Velma!", "reason": "Belma -> Velma"}]
+        _MockOpenAIHandler.response_by_model = {}
+        _MockOpenAIHandler.response_decisions = None
+        _MockOpenAIHandler.last_requests = []
+        _MockOpenAIHandler.reject_reasoning_effort = True
+        _MockOpenAIHandler.request_count = 0
+        server = http.server.HTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                srt = Path(td) / "E01.srt"
+                srt.write_text(
+                    "1\n00:00:01,000 --> 00:00:02,000\nOh, Belma!\n\n"
+                    "2\n00:00:03,000 --> 00:00:04,000\nSecond cue.\n\n",
+                    encoding="utf-8",
+                )
+                rc = srt_proofread.main(
+                    [
+                        str(srt),
+                        "--diff",
+                        "--chunk-size",
+                        "1",
+                        "--api-base",
+                        f"http://127.0.0.1:{port}/v1",
+                        "--model",
+                        "no-reasoning-model",
+                        "--reasoning-effort",
+                        "high",
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                # Req 1 sends reasoning_effort="high" -> 400 -> Req 2 omits it -> Req 3 (chunk 2) omits it sticky
+                self.assertEqual(_MockOpenAIHandler.last_requests[0].get("reasoning_effort"), "high")
+                self.assertNotIn("reasoning_effort", _MockOpenAIHandler.last_requests[1])
+                self.assertNotIn("reasoning_effort", _MockOpenAIHandler.last_requests[2])
+                self.assertEqual(_MockOpenAIHandler.request_count, 3)
+        finally:
+            _MockOpenAIHandler.reject_reasoning_effort = False
+            server.shutdown()
+            server.server_close()
+
+    def test_pass2_diff_and_from_report(self):
+        _MockOpenAIHandler.response_by_model = {
+            "pass1-fast": {
+                "edits": [
+                    {"id": 1, "text": "Oh, Velma, look!", "reason": "Belma -> Velma"},
+                    {"id": 2, "text": "Nephew Normal.", "reason": "false proper noun edit"},
+                    {"id": 3, "text": "Million dollars but you spend tonight.", "reason": "Roe Biden -> but"},
+                ]
+            },
+            "pass2-judge": {
+                "decisions": [
+                    {"id": 1, "action": "keep", "text": "", "reason": "correct character fix"},
+                    {"id": 2, "action": "revert", "text": "", "reason": "Norval is the character's actual name"},
+                    {
+                        "id": 3,
+                        "action": "revise",
+                        "text": "Million dollars provided you spend tonight.",
+                        "reason": "Roe Biden is a phonetic mishearing of provided",
+                    },
+                ]
+            },
+        }
+        _MockOpenAIHandler.last_requests = []
+        _MockOpenAIHandler.request_count = 0
+        server = http.server.HTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                srt = root / "E16.srt"
+                srt.write_text(
+                    "1\n00:00:01,000 --> 00:00:02,000\nOh, Belma, look!\n\n"
+                    "2\n00:00:03,000 --> 00:00:04,000\nNephew Norval.\n\n"
+                    "3\n00:00:05,000 --> 00:00:08,000\nMillion dollars Roe Biden you spend tonight.\n\n",
+                    encoding="utf-8",
+                )
+                out_dir = root / "out"
+                report_p12 = root / "p12_report.json"
+                rc = srt_proofread.main(
+                    [
+                        str(srt),
+                        "-o",
+                        str(out_dir),
+                        "--api-base",
+                        f"http://127.0.0.1:{port}/v1",
+                        "--model",
+                        "pass1-fast",
+                        "--reasoning-effort",
+                        "medium",
+                        "--pass2-model",
+                        "pass2-judge",
+                        "--pass2-mode",
+                        "diff",
+                        "--pass2-reasoning-effort",
+                        "xhigh",
+                        "--report",
+                        str(report_p12),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                out_cues = common.parse_srt(out_dir / "E16.srt")
+                self.assertEqual(out_cues[0].text, "Oh, Velma, look!")
+                self.assertEqual(out_cues[1].text, "Nephew Norval.")  # Reverted!
+                self.assertEqual(out_cues[2].text, "Million dollars provided you spend tonight.")  # Revised!
+
+                rep = json.loads(report_p12.read_text(encoding="utf-8"))[0]
+                self.assertEqual(rep["reasoning_effort"], "medium")
+                self.assertEqual(rep["pass2_model"], "pass2-judge")
+                self.assertEqual(rep["pass2_reasoning_effort"], "xhigh")
+                self.assertEqual(rep["pass2_stats"], {"kept": 1, "reverted": 1, "revised": 1, "rejected": 0})
+                self.assertEqual(len(rep["pass1_edits"]), 3)
+                self.assertEqual(len(rep["edits"]), 2)
+                self.assertEqual(rep["pass2_usage"]["total_tokens"], 125)
+                self.assertEqual(_MockOpenAIHandler.last_requests[1].get("reasoning_effort"), "xhigh")
+
+                # Now test --from-report: save a Pass-1-only report and run Pass 2 alone (1 request only!)
+                p1_only_report = root / "p1_only.json"
+                p1_only_report.write_text(
+                    json.dumps([{"file": str(srt), "edits": rep["pass1_edits"]}]),
+                    encoding="utf-8",
+                )
+                _MockOpenAIHandler.request_count = 0
+                out_dir2 = root / "out_from_report"
+                rc2 = srt_proofread.main(
+                    [
+                        str(srt),
+                        "-o",
+                        str(out_dir2),
+                        "--from-report",
+                        str(p1_only_report),
+                        "--api-base",
+                        f"http://127.0.0.1:{port}/v1",
+                        "--pass2-model",
+                        "pass2-judge",
+                        "--pass2-mode",
+                        "diff",
+                    ]
+                )
+                self.assertEqual(rc2, 0)
+                self.assertEqual(_MockOpenAIHandler.request_count, 1)
+                self.assertEqual(
+                    (out_dir / "E16.srt").read_text(encoding="utf-8"),
+                    (out_dir2 / "E16.srt").read_text(encoding="utf-8"),
+                )
+        finally:
+            _MockOpenAIHandler.response_by_model = {}
+            server.shutdown()
+            server.server_close()
+
+    def test_pass2_full_mode_reverts_and_adds(self):
+        _MockOpenAIHandler.response_by_model = {
+            "pass1-fast": {
+                "edits": [
+                    {"id": 1, "text": "Oh, Velma, look!", "reason": "Belma -> Velma"},
+                    {"id": 2, "text": "Nephew Normal.", "reason": "false edit"},
+                ]
+            },
+            "pass2-full": {
+                "edits": [
+                    {"id": 2, "text": "Nephew Norval.", "reason": "revert false edit"},
+                    {"id": 3, "text": "Get out of here, bats!", "reason": "missed ASR fix"},
+                ]
+            },
+        }
+        server = http.server.HTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                srt = root / "E05.srt"
+                srt.write_text(
+                    "1\n00:00:01,000 --> 00:00:02,000\nOh, Belma, look!\n\n"
+                    "2\n00:00:03,000 --> 00:00:04,000\nNephew Norval.\n\n"
+                    "3\n00:00:05,000 --> 00:00:07,000\nGet out of here, bitch.\n\n",
+                    encoding="utf-8",
+                )
+                out_dir = root / "out"
+                rep_path = root / "full_report.json"
+                rc = srt_proofread.main(
+                    [
+                        str(srt),
+                        "-o",
+                        str(out_dir),
+                        "--api-base",
+                        f"http://127.0.0.1:{port}/v1",
+                        "--model",
+                        "pass1-fast",
+                        "--pass2-model",
+                        "pass2-full",
+                        "--pass2-mode",
+                        "full",
+                        "--report",
+                        str(rep_path),
+                    ]
+                )
+                self.assertEqual(rc, 0)
+                cues = common.parse_srt(out_dir / "E05.srt")
+                self.assertEqual(cues[0].text, "Oh, Velma, look!")
+                self.assertEqual(cues[1].text, "Nephew Norval.")
+                self.assertEqual(cues[2].text, "Get out of here, bats!")
+                rep = json.loads(rep_path.read_text(encoding="utf-8"))[0]
+                self.assertEqual(rep["pass2_stats"], {"kept": 1, "reverted": 1, "revised": 0, "added": 1, "rejected": 0})
+        finally:
+            _MockOpenAIHandler.response_by_model = {}
+            server.shutdown()
+            server.server_close()
 
     @unittest.skipUnless(shutil.which("patch"), "GNU patch required")
     def test_patch_mode_and_diff2patch_apply_cleanly_with_gnu_patch(self):
