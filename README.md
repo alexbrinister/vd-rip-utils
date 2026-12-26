@@ -86,6 +86,7 @@ muxsub /media/Show/Season3 --in-place --srt-dir /media/Show/Season3/srts
 See the [`docs/`](docs/) directory for full technical guides and references:
 
 - **[Usage & Workflows](docs/usage.md):** Full CLI flag reference and recipes for `makesub`, `srt-proofread`, and `muxsub`.
+- **[Cross-Provider Benchmark Report](docs/benchmarks/season1-report.md):** Heat maps, cost-vs-F1 Pareto frontier, and Pass-2 judge evaluation across 12 models (OpenAI, Gemini, Claude, Meta Muse), plus the **[Experiment Setup Guide](docs/benchmarks/experiment-setup.md)** and runnable scripts in [`benchmarks/season1/`](benchmarks/season1/).
 - **[Alignment Deep Dive](docs/alignment-deep-dive.md):** Why Whisper natively starts subtitles early, why VAD alone fails on DVD AC-3 / cartoon SFX, how Cross-Attention DTW aligns words directly against audio, and real CPU vs. Vulkan GPU benchmarks.
 - **[Configuration Guide](docs/configuration.md):** JSON schemas for `--replacements` regex rules and `srt-proofread` `--context` files (plus Kodi/tinyMediaManager `.nfo` auto-loading).
 - **[Arch Linux Setup & GPU Guide](docs/arch-setup.md):** Official `extra` repo packages, Vulkan vs. CUDA (including Pascal/`sm_61` caveats), AUR setup (`aurutils` and `yay`), and optional local LLM servers.

@@ -401,7 +401,15 @@ def call_openai_compatible(
         choices = resp_json.get("choices") or []
         if not choices:
             raise RuntimeError(f"Empty choices in response from {url}")
-        content = choices[0].get("message", {}).get("content", "")
+        finish_reason = choices[0].get("finish_reason")
+        content = choices[0].get("message", {}).get("content") or ""
+        if not content.strip():
+            last_parse_err = RuntimeError(
+                f"Empty content from {model} (finish_reason={finish_reason!r}; try smaller --chunk-size or lower --reasoning-effort)"
+            )
+            if parse_attempt == 0:
+                continue
+            raise last_parse_err
         try:
             return extract_json_object(content, salvage_key=salvage_key)
         except (ValueError, json.JSONDecodeError) as exc:

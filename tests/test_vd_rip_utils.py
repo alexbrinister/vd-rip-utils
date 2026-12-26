@@ -25,6 +25,7 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
     reject_temperature = False
     reject_json_schema = False
     reject_reasoning_effort = False
+    return_null_content = False
     request_count = 0
 
     def do_POST(self):
@@ -85,9 +86,9 @@ class _MockOpenAIHandler(http.server.BaseHTTPRequestHandler):
                     "index": 0,
                     "message": {
                         "role": "assistant",
-                        "content": json.dumps(content_obj),
+                        "content": None if self.return_null_content else json.dumps(content_obj),
                     },
-                    "finish_reason": "stop",
+                    "finish_reason": "length" if self.return_null_content else "stop",
                 }
             ],
             "usage": {
@@ -625,6 +626,29 @@ class TestSrtProofread(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_empty_null_content_reports_finish_reason(self):
+        _MockOpenAIHandler.return_null_content = True
+        server = http.server.HTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                srt_proofread.call_openai_compatible(
+                    api_base=f"http://127.0.0.1:{port}/v1",
+                    api_key=None,
+                    model="deep-thinker",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    temperature=0.0,
+                    timeout=10.0,
+                )
+            self.assertIn("finish_reason='length'", str(ctx.exception))
+        finally:
+            _MockOpenAIHandler.return_null_content = False
+            server.shutdown()
+            server.server_close()
+
     def test_pass2_full_mode_reverts_and_adds(self):
         _MockOpenAIHandler.response_by_model = {
             "pass1-fast": {
@@ -682,6 +706,29 @@ class TestSrtProofread(unittest.TestCase):
                 self.assertEqual(rep["pass2_stats"], {"kept": 1, "reverted": 1, "revised": 0, "added": 1, "rejected": 0})
         finally:
             _MockOpenAIHandler.response_by_model = {}
+            server.shutdown()
+            server.server_close()
+
+    def test_empty_null_content_reports_finish_reason(self):
+        _MockOpenAIHandler.return_null_content = True
+        server = http.server.HTTPServer(("127.0.0.1", 0), _MockOpenAIHandler)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                srt_proofread.call_openai_compatible(
+                    api_base=f"http://127.0.0.1:{port}/v1",
+                    api_key=None,
+                    model="deep-thinker",
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    temperature=0.0,
+                    timeout=10.0,
+                )
+            self.assertIn("finish_reason='length'", str(ctx.exception))
+        finally:
+            _MockOpenAIHandler.return_null_content = False
             server.shutdown()
             server.server_close()
 
