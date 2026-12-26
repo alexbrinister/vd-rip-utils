@@ -1,6 +1,6 @@
 # Cross-Provider Benchmark Setup & Methodology
 
-This guide documents the exact infrastructure, database spend-tracking setup, evaluation methodology, and reproducible CLI commands behind [season1-report.md](season1-report.md). All benchmark scripts live in [`benchmarks/season1/`](../../benchmarks/season1/).
+This guide documents the exact infrastructure, database spend-tracking setup, evaluation methodology, and reproducible CLI commands behind [season1-report.md](season1-report.md). For an explanation of what the metrics measure and how they compare to published ASR literature, see [experiment-background.md](experiment-background.md). All benchmark scripts live alongside these docs in this directory (`benchmarks/srt-proofread_accuracy/`).
 
 ---
 
@@ -78,7 +78,7 @@ prisma generate --schema "$(python -c 'import litellm, pathlib; print(pathlib.Pa
 ```
 
 ### Step D: Configure & Launch LiteLLM Proxy
-Copy [`benchmarks/season1/litellm_config.example.yaml`](../../benchmarks/season1/litellm_config.example.yaml) to `~/.config/litellm/config.yaml`. Key settings in that config:
+Copy [`litellm_config.example.yaml`](litellm_config.example.yaml) to `~/.config/litellm/config.yaml`. Key settings in that config:
 - **`model_info` explicit token pricing** on every model so `"LiteLLM_SpendLogs"` tracks exact USD even for brand-new models not yet in LiteLLM's default cost map.
 - **`drop_params: false`** so unsupported `reasoning_effort` levels error explicitly (allowing `srt-proofread` to log a warning) rather than silently falling back during benchmark sweeps.
 - **No Anthropic prompt caching:** `srt-proofread`'s system prompt is ~210 tokens (below Claude 5.5/5.6's 512-token minimum breakpoint), and >92% of cost comes from output/reasoning tokens rather than input tokens.
@@ -95,41 +95,41 @@ litellm --config ~/.config/litellm/config.yaml --port 4000
 
 ## 3. Running the Benchmark Pipeline
 
-All scripts live in [`benchmarks/season1/`](../../benchmarks/season1/) and are idempotent/resumable (completed 5/5 runs are skipped automatically on re-run):
+All scripts live in `benchmarks/srt-proofread_accuracy/` and are idempotent/resumable (completed 5/5 runs are skipped automatically on re-run):
 
 ```bash
 # Phase 0: 1-cue smoke test + reasoning_effort capability probe across all 12 models (~$0.05)
-python3 benchmarks/season1/smoke_test_litellm.py \
+python3 benchmarks/srt-proofread_accuracy/smoke_test_litellm.py \
   --env-file ~/.config/litellm/.env
 
 # Phase 1: Single-pass sweep (40 runs across 4 providers in parallel)
-python3 benchmarks/season1/run_phase1.py \
+python3 benchmarks/srt-proofread_accuracy/run_phase1.py \
   --subset-dir /path/to/subset_srts \
   --runs-dir /tmp/bench_runs \
   --context ~/.config/vd-rip-utils/scooby_doo_s1_context.json \
   --env-file ~/.config/litellm/.env
 
 # Phase 2: Pass-2 judge benchmark on frozen Phase-1 medium reports (21 runs)
-python3 benchmarks/season1/run_phase2.py \
+python3 benchmarks/srt-proofread_accuracy/run_phase2.py \
   --subset-dir /path/to/subset_srts \
   --runs-dir /tmp/bench_runs \
   --context ~/.config/vd-rip-utils/scooby_doo_s1_context.json \
   --env-file ~/.config/litellm/.env
 
 # Phase 3: Pool unique candidate edits & score against gold_eval.py
-python3 benchmarks/season1/pool_candidates.py \
+python3 benchmarks/srt-proofread_accuracy/pool_candidates.py \
   --subset-dir /path/to/subset_srts \
   --runs-dir /tmp/bench_runs \
   --out /tmp/bench_runs/pooled_candidates.txt
 
-python3 benchmarks/season1/gold_eval.py \
+python3 benchmarks/srt-proofread_accuracy/gold_eval.py \
   --subset-dir /path/to/subset_srts \
   --runs-dir /tmp/bench_runs \
   --out /tmp/bench_runs/scored_results.json
 
-# Phase 4: Regenerate all 3 charts (can also run directly on the committed scored_results.json!)
-python3 benchmarks/season1/generate_charts.py \
-  --scored benchmarks/season1/scored_results.json \
+# Phase 4: Regenerate all 3 charts (defaults to scored_results.json -> images/ in this directory)
+python3 benchmarks/srt-proofread_accuracy/generate_charts.py \
+  --scored benchmarks/srt-proofread_accuracy/scored_results.json \
   --out-dir /tmp/bench_charts
 ```
 

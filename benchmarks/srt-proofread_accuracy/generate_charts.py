@@ -271,7 +271,7 @@ def render_all(scored_path: Path, out_dir: Path) -> None:
 def main() -> int:
     p = argparse.ArgumentParser(description="Generate benchmark heat maps and Pareto frontier PNGs.")
     p.add_argument("--scored", default=str(Path(__file__).resolve().parent / "scored_results.json"))
-    p.add_argument("--out-dir", required=True)
+    p.add_argument("--out-dir", default=str(Path(__file__).resolve().parent / "images"))
     args = p.parse_args()
     render_all(Path(args.scored).expanduser().resolve(), Path(args.out_dir).expanduser().resolve())
     return 0
