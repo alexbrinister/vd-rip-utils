@@ -1,4 +1,4 @@
-# `srt-proofread` Cross-Provider Benchmark Report (Season 1)
+# `srt-proofread` Cross-Provider Performance Benchmark Report (Season 1)
 
 > **Experimental Scope & Caveats:** Evaluated on a fixed, stratified 5-episode subset of *Scooby-Doo, Where Are You!* Season 1 (`E01`, `E02`, `E07`, `E11`, `E16` — **1,292 cues**, ~28.5% of the 17-episode season) generated offline by `makesub` (`whisper.cpp` `ggml-large-v3-turbo-q5_0` + Cross-Attention DTW on 1969 mono AC-3 DVD audio). All 270 unique candidate cues touched by any run were **audited by hand** into a frozen ground-truth set of **111 Dialogue ASR errors** and **59 Theme-Song ASR errors** (no LLM-as-judge circularity). All API traffic routed through a local LiteLLM Proxy backed by PostgreSQL `"LiteLLM_SpendLogs"` (pricing snapshot: Dec 2026). See [experiment-background.md](experiment-background.md) for what these metrics measure (and how `90.1%` Dialogue F1 translates to ~98.5%–99.5% end-to-end word accuracy), [experiment-setup.md](experiment-setup.md) for full reproduction steps, and [README.md](README.md) for all benchmark scripts and raw scored metrics in this folder.
 
@@ -13,7 +13,9 @@
 2. **Modulating `--reasoning-effort` is the single highest-ROI lever on budget models.**
    - Raising `gpt-6-luna` from `medium` → `high` added **+12.1 Dialogue F1** (48.1% → **60.2%**) and cut bad edits by **58%** (12 → 5) for just **+$0.012** (total **$0.026** for 5 episodes, or **~$0.09/season**).
    - Raising `gemini-4-helium` from `low` → `high` jumped from **50.0% → 82.5% Dialogue F1** while maintaining **100.0% precision (0 bad edits)** at every effort level.
-3. **Recommended Configurations by Budget Tier** *(extrapolated to a full 17-episode season = 3.51×)*:
+3. **Wall-clock latency is governed by reasoning-token verbosity, not raw generation speed (`tok/s`).**
+   - Across the 40 single-pass runs, wall time spans **179×** (**16s** to **47.8 min** for 5 episodes). Meta Muse generates tokens fastest (**269–348 tok/s**), yet `gpt-6.3-astra` (**~80 tok/s**) finishes **4.5×–10× faster** than `gemini-4-carbon@high` and `claude-opus-5-6@max` at equal accuracy because its reasoning traces are orders of magnitude more concise.
+4. **Recommended Configurations by Budget Tier** *(extrapolated to a full 17-episode season = 3.51×)*:
    - **Ultra-budget (~$0.09/season):** `gpt-6-luna` at `--reasoning-effort high` (**60.2% D-F1**, 90.9% prec).
    - **Best overall value (~$0.50–$1.55/season):** `gpt-6.2-sol@medium` (**77.4% D-F1**, ~$0.49/season), `gemini-4-carbon@low` (**85.7% D-F1**, ~$0.82/season), or `gpt-6.3-astra@medium` (**86.3% D-F1**, **98.8% prec**, 91s, ~$1.55/season).
    - **Zero-regression production (~$1.60–$3.80/season):** `gemini-4-helium@high` (**82.5% D-F1**, **0 bad edits**) or `gemini-4-neon@high` (**88.4% D-F1**, **0 bad edits**).
@@ -74,7 +76,51 @@ Every point along the single-pass Pareto frontier (sorted from cheapest to highe
 
 ---
 
-## 4. Actual Spend Reconciliation (PostgreSQL `"LiteLLM_SpendLogs"`)
+## 4. Speed, Latency & Throughput Performance
+
+Because `srt-proofread --report` records exact wall-clock `elapsed_sec` (`time.monotonic()`), output tokens, and reasoning tokens for every episode, we can evaluate **execution speed** alongside accuracy and cost. Across all 40 single-pass runs (processed sequentially across the 5 benchmark episodes), total wall time spans **179×**—from **16.0s** (`claude-sonnet-5-5@low`, 3.2s/ep) to **47.8 min** (`gemini-4-carbon@high`, 9.6 min/ep).
+
+![Wall-Clock Latency vs Dialogue F1 and Median Generation Throughput](images/speed_and_throughput.png)
+
+### Speed–Accuracy Frontier & Key Configurations
+
+| Configuration | Dialogue F1 | Wall Time (5 eps) | Sec / Episode | Est. Full Season (17 eps) | Output Tok (Reasoning) | Effective Speed | Cost (5 eps) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `claude-sonnet-5-5@low` | 27.6% | **16.0s** | 3.2s | ~0.9 min | 2,119 *(0)* | 132.4 tok/s | $0.077 |
+| `muse-ember@low` | 50.6% | **36.2s** | 7.2s | ~2.1 min | 12,361 *(9,405)* | **341.5 tok/s** | $0.008 |
+| `muse-wonder@low` | 71.3% | **48.6s** | 9.7s | ~2.8 min | 13,759 *(9,515)* | **283.1 tok/s** | $0.349 |
+| `gpt-6.2-sol@low` | 73.1% | **60.9s** | 12.2s | ~3.6 min | 5,073 *(0)* | 83.3 tok/s | $0.087 |
+| `gpt-6.3-astra@low` | 85.6% | **69.2s** | 13.8s | ~4.0 min | 6,020 *(50)* | 87.0 tok/s | $0.385 |
+| `gemini-4-carbon@low` | 85.7% | **77.3s** | 15.5s | ~4.5 min | 6,999 *(0)* | 90.5 tok/s | $0.233 |
+| **`gpt-6.3-astra@medium`** | **86.3%** | **90.8s** | **18.2s** | **~5.3 min** | **7,452 *(1,184)*** | **82.1 tok/s** | **$0.443** |
+| `gpt-6.2-sol@medium` | 77.4% | **118.9s** | 23.8s | ~7.0 min | 10,231 *(4,495)* | 86.0 tok/s | $0.138 |
+| `gpt-6.3-astra@high` | 87.6% | **195.1s** | 39.0s | ~11.4 min | 15,009 *(8,357)* | 76.9 tok/s | $0.745 |
+| `gemini-4-helium@high` | 82.5% | **221.8s** | 44.4s | ~13.0 min | 55,823 *(48,975)* | 251.7 tok/s | $0.454 |
+| `muse-wonder@xhigh` | 78.7% | **277.6s** | 55.5s | ~16.2 min | 71,371 *(66,256)* | **257.1 tok/s** | $1.501 |
+| `gpt-6-luna@high` | 60.2% | **300.2s** | 60.0s | ~17.6 min | 47,864 *(43,675)* | 159.4 tok/s | $0.026 |
+| `gemini-4-neon@high` | 88.4% | **448.2s** | 89.6s | ~26.2 min | 67,221 *(60,462)* | 150.0 tok/s | $1.078 |
+| **`gpt-6.3-astra@xhigh`** | **90.0%** | **640.4s** | **128.1s** | **~37.5 min** | **44,067 *(36,657)*** | **68.8 tok/s** | **$1.907** |
+| `claude-opus-5-6@max` | 86.3% | **913.9s** | 182.8s | ~53.5 min | 110,221 *(101,215)* | 120.6 tok/s | $2.316 |
+| `gemini-4-neon@xhigh` | **93.1%** | **1,609.3s** | 321.9s | ~94.2 min | 233,869 *(225,914)* | 145.3 tok/s | $3.578 |
+| `gemini-4-carbon@high` | 90.1% | **2,868.9s** | 573.8s | ~167.8 min | 293,025 *(285,777)* | 102.1 tok/s | $5.975 |
+
+### Key Performance Takeaways
+1. **Raw generation speed (`tok/s`) and wall-clock latency tell opposite stories.**
+   - **Meta Muse** leads raw serving throughput (`muse-ember` **348 tok/s** median, `muse-wonder` **269 tok/s**), followed by `claude-haiku-5-5` (**251 tok/s**) and `gemini-4-helium` (**250 tok/s**), while `gpt-6.3-astra` is the slowest raw generator (**80 tok/s** median).
+   - **Yet `gpt-6.3-astra` dominates the high-accuracy speed frontier** because its thinking traces are dramatically shorter:
+     - `gpt-6.3-astra@medium` (**86.3% D-F1**) needed just **1,184 reasoning tokens** → **91s (1.5 min)**, whereas `claude-opus-5-6@max` (identical **86.3% D-F1**) emitted **101,215 reasoning tokens** (85× more) → **914s (15.2 min)** (**10× slower** despite 1.5× higher `tok/s`).
+     - `gpt-6.3-astra@xhigh` (**90.0% D-F1**) emitted **36,657 reasoning tokens** → **640s (10.7 min)**, vs. `gemini-4-carbon@high` (**90.1% D-F1**) emitting **285,777 reasoning tokens** → **2,869s (47.8 min)** (**4.5× slower**).
+2. **Overhead relative to offline Whisper transcription (`makesub`):**
+   - Local transcription of Season 1 with `makesub` (`ggml-large-v3-turbo-q5_0` + Cross-Attention DTW on an NVIDIA GTX 1060 via Vulkan) took **36.3 minutes across 17 episodes (~2.1 min/episode, or ~10.7 min for 5 episodes)**.
+   - Sweet-spot single-pass models (`gemini-4-carbon@low`, `gpt-6.3-astra@medium`, `gpt-6.2-sol@medium`, `gpt-6.3-astra@high`) add only **15–39 sec/episode** (~12%–30% overhead on top of local transcription).
+   - By contrast, `gemini-4-neon@xhigh` (**5.4 min/ep**) and `gemini-4-carbon@high` (**9.6 min/ep**) take **2.5× to 4.5× longer than local Whisper transcription itself**, becoming the dominant pipeline bottleneck.
+3. **Pass-2 judge latency & sequential execution note:**
+   - Pass-2 `diff` judging with thinking-heavy judges is also slow: `gemini-4-carbon@high` took **20–34 minutes** (`1,178s–2,028s`) just to audit Pass-1 diffs, and `claude-opus-5-6@max` took **5.7–13.5 minutes** (`341s–808s`)—again slower than running a stronger single-pass model directly.
+   - All wall times above reflect `srt-proofread`'s current **sequential** per-file execution. Processing episodes concurrently across files would reduce batch wall time roughly linearly up to provider rate limits (~4–5× faster on a 5-episode batch).
+
+---
+
+## 5. Actual Spend Reconciliation (PostgreSQL `"LiteLLM_SpendLogs"`)
 
 Queried directly from the local PostgreSQL `litellm` database across the entire experiment (Phase 0 smoke tests + all 40 Phase-1 runs + all 17 Pass-2 `diff` runs + 3.6 Pass-2 `full` runs + Carbon's retried length-truncation episodes):
 

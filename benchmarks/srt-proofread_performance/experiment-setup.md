@@ -1,6 +1,6 @@
 # Cross-Provider Benchmark Setup & Methodology
 
-This guide documents the exact infrastructure, database spend-tracking setup, evaluation methodology, and reproducible CLI commands behind [season1-report.md](season1-report.md). For an explanation of what the metrics measure and how they compare to published ASR literature, see [experiment-background.md](experiment-background.md). All benchmark scripts live alongside these docs in this directory (`benchmarks/srt-proofread_accuracy/`).
+This guide documents the exact infrastructure, database spend-tracking setup, evaluation methodology, and reproducible CLI commands behind [season1-report.md](season1-report.md). For an explanation of what the metrics measure and how they compare to published ASR literature, see [experiment-background.md](experiment-background.md). All benchmark scripts live alongside these docs in this directory (`benchmarks/srt-proofread_performance/`).
 
 ---
 
@@ -95,41 +95,41 @@ litellm --config ~/.config/litellm/config.yaml --port 4000
 
 ## 3. Running the Benchmark Pipeline
 
-All scripts live in `benchmarks/srt-proofread_accuracy/` and are idempotent/resumable (completed 5/5 runs are skipped automatically on re-run):
+All scripts live in `benchmarks/srt-proofread_performance/` and are idempotent/resumable (completed 5/5 runs are skipped automatically on re-run):
 
 ```bash
 # Phase 0: 1-cue smoke test + reasoning_effort capability probe across all 12 models (~$0.05)
-python3 benchmarks/srt-proofread_accuracy/smoke_test_litellm.py \
+python3 benchmarks/srt-proofread_performance/smoke_test_litellm.py \
   --env-file ~/.config/litellm/.env
 
 # Phase 1: Single-pass sweep (40 runs across 4 providers in parallel)
-python3 benchmarks/srt-proofread_accuracy/run_phase1.py \
+python3 benchmarks/srt-proofread_performance/run_phase1.py \
   --subset-dir /path/to/subset_srts \
   --runs-dir /tmp/bench_runs \
   --context ~/.config/vd-rip-utils/scooby_doo_s1_context.json \
   --env-file ~/.config/litellm/.env
 
 # Phase 2: Pass-2 judge benchmark on frozen Phase-1 medium reports (21 runs)
-python3 benchmarks/srt-proofread_accuracy/run_phase2.py \
+python3 benchmarks/srt-proofread_performance/run_phase2.py \
   --subset-dir /path/to/subset_srts \
   --runs-dir /tmp/bench_runs \
   --context ~/.config/vd-rip-utils/scooby_doo_s1_context.json \
   --env-file ~/.config/litellm/.env
 
 # Phase 3: Pool unique candidate edits & score against gold_eval.py
-python3 benchmarks/srt-proofread_accuracy/pool_candidates.py \
+python3 benchmarks/srt-proofread_performance/pool_candidates.py \
   --subset-dir /path/to/subset_srts \
   --runs-dir /tmp/bench_runs \
   --out /tmp/bench_runs/pooled_candidates.txt
 
-python3 benchmarks/srt-proofread_accuracy/gold_eval.py \
+python3 benchmarks/srt-proofread_performance/gold_eval.py \
   --subset-dir /path/to/subset_srts \
   --runs-dir /tmp/bench_runs \
   --out /tmp/bench_runs/scored_results.json
 
-# Phase 4: Regenerate all 3 charts (defaults to scored_results.json -> images/ in this directory)
-python3 benchmarks/srt-proofread_accuracy/generate_charts.py \
-  --scored benchmarks/srt-proofread_accuracy/scored_results.json \
+# Phase 4: Regenerate all 4 charts (defaults to scored_results.json -> images/ in this directory)
+python3 benchmarks/srt-proofread_performance/generate_charts.py \
+  --scored benchmarks/srt-proofread_performance/scored_results.json \
   --out-dir /tmp/bench_charts
 ```
 

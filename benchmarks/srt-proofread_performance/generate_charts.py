@@ -265,7 +265,108 @@ def render_all(scored_path: Path, out_dir: Path) -> None:
     plt.tight_layout()
     fig.savefig(out_dir / "heatmap_pass2_judges.png", dpi=200)
     plt.close(fig)
-    print(f"Generated 3 charts in {out_dir}")
+
+    # --- Chart 4: Speed, Latency & Throughput Performance ---
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15.0, 6.8), dpi=200, gridspec_kw={"width_ratios": [1.45, 1.0]})
+
+    for r in p1:
+        pr = prov_of(r["model"])
+        ax1.scatter(r["elapsed_sec"], r["d_f1"] * 100, c=PROV_COLORS[pr], s=EFF_SIZES[r["effort"]],
+                    alpha=0.88, edgecolors="#222222", linewidths=0.7, zorder=4)
+
+    # Speed-Accuracy Pareto frontier
+    sp_pareto, best_f1 = [], -1.0
+    for r in sorted(p1, key=lambda x: x["elapsed_sec"]):
+        if r["d_f1"] > best_f1 + 1e-6:
+            sp_pareto.append(r)
+            best_f1 = r["d_f1"]
+    ax1.plot([r["elapsed_sec"] for r in sp_pareto], [r["d_f1"] * 100 for r in sp_pareto],
+             color="#111111", linestyle="--", linewidth=1.6, zorder=3)
+
+    # Local Whisper makesub reference line (~36.3 min / 17 eps * 5 eps ≈ 641s on GTX 1060 Vulkan)
+    whisper_5ep_s = 641.0
+    ax1.axvline(whisper_5ep_s, color="#dc2626", linestyle=":", linewidth=1.6, zorder=2)
+    ax1.text(whisper_5ep_s * 1.08, 43.0, "Local Whisper makesub\n(~10.7m / 5 eps, GTX 1060)",
+             fontsize=7.6, color="#b91c1c", fontweight="bold", va="center",
+             bbox=dict(boxstyle="round,pad=0.22", fc="#fef2f2", ec="#fca5a5", lw=0.7, alpha=0.92))
+
+    sp_labels = {
+        "p1_claude-sonnet-5-5_low": ("sonnet@low\n16s | 27.6%", (10, -14)),
+        "p1_muse-ember_low": ("ember@low\n36s | 50.6%", (-16, 16)),
+        "p1_muse-wonder_low": ("wonder@low\n49s | 71.3%", (-66, 10)),
+        "p1_gpt-6.2-sol_low": ("sol@low\n61s | 73.1%", (10, -16)),
+        "p1_gpt-6.3-astra_low": ("astra@low\n69s | 85.6%", (-72, 2)),
+        "p1_gemini-4-carbon_low": ("carbon@low\n77s | 85.7%", (-28, 28)),
+        "p1_gpt-6.3-astra_medium": ("astra@med\n91s | 86.3%\n(1.2k rsn)", (22, -26)),
+        "p1_gpt-6.3-astra_high": ("astra@high\n195s | 87.6%", (-18, 24)),
+        "p1_gemini-4-neon_high": ("neon@high\n448s | 88.4% (0 bad)", (-46, -34)),
+        "p1_gpt-6.3-astra_xhigh": ("astra@xhigh\n640s | 90.0%", (-38, 26)),
+        "p1_claude-opus-5-6_max": ("opus@max\n914s | 86.3%\n(101k rsn)", (-22, -46)),
+        "p1_gemini-4-neon_xhigh": ("neon@xhigh\n1609s | 93.1%", (-40, 18)),
+        "p1_gemini-4-carbon_high": ("carbon@high\n2869s | 90.1%\n(286k rsn)", (-28, -46)),
+    }
+    for rid, (lbl, offset) in sp_labels.items():
+        r = by_id.get(rid)
+        if not r:
+            continue
+        ax1.annotate(lbl, xy=(r["elapsed_sec"], r["d_f1"] * 100), xytext=offset, textcoords="offset points",
+                     fontsize=7.3, color="#111111",
+                     bbox=dict(boxstyle="round,pad=0.18", fc="white", ec="none", alpha=0.82),
+                     arrowprops=dict(arrowstyle="-", color="#666666", lw=0.7), zorder=6)
+
+    def fmt_dur(sec: float, _pos: object = None) -> str:
+        if sec < 60:
+            return f"{sec:g}s"
+        return f"{sec / 60:.0f}m" if (sec / 60) >= 10 else f"{sec / 60:g}m"
+
+    ax1.set_xscale("log")
+    ax1.set_xlim(12, 4600)
+    ax1.set_xticks([15, 30, 60, 120, 300, 600, 1200, 2400, 3600])
+    ax1.xaxis.set_major_formatter(mticker.FuncFormatter(fmt_dur))
+    ax1.set_ylim(15, 105)
+    ax1.grid(True, which="both", linestyle=":", alpha=0.45)
+    ax1.set_xlabel("Wall-Clock Time for 5 Episodes — Log Scale (sequential)", fontsize=10, fontweight="bold")
+    ax1.set_ylabel("Dialogue F1 (%)", fontsize=10, fontweight="bold")
+
+    ax1_top = ax1.twiny()
+    ax1_top.set_xscale("log")
+    ax1_top.set_xlim(12 * scale_17, 4600 * scale_17)
+    ax1_top.set_xticks([60, 180, 300, 600, 1800, 3600, 7200, 14400])
+    ax1_top.xaxis.set_major_formatter(mticker.FuncFormatter(fmt_dur))
+    ax1_top.set_xlabel("Extrapolated Full 17-Episode Season Wall Time", fontsize=9, color="#555555")
+    ax1_top.tick_params(colors="#555555")
+
+    sp_handles = [mpatches.Patch(color=PROV_COLORS[k], label=PROV_LABELS[k]) for k in ("openai", "gemini", "anthropic", "meta")]
+    sp_handles.append(plt.Line2D([0], [0], color="#111111", lw=1.6, ls="--", label="Speed-Accuracy Pareto Frontier"))
+    ax1.legend(handles=sp_handles, loc="lower right", fontsize=7.8, framealpha=0.95)
+    ax1.set_title("A. Wall-Clock Latency vs. Dialogue F1\n(Marker size = effort; rsn = reasoning tokens across 5 eps)", fontsize=10.5, fontweight="bold", pad=18)
+
+    # Panel B: Median effective output throughput (out_tok / elapsed_sec) by model
+    model_tps = []
+    for _, m, _ in MODEL_ORDER:
+        m_runs = [r for r in p1 if r["model"] == m and r["elapsed_sec"] > 0]
+        vals = [r["out_tok"] / r["elapsed_sec"] for r in m_runs]
+        med = float(np.median(vals))
+        model_tps.append((m, med, min(vals), max(vals), PROV_COLORS[prov_of(m)]))
+    model_tps.sort(key=lambda x: x[1], reverse=True)
+
+    y_pos = np.arange(len(model_tps))
+    ax2.barh(y_pos, [x[1] for x in model_tps], color=[x[4] for x in model_tps],
+             alpha=0.88, edgecolor="#222222", linewidth=0.6)
+    ax2.set_yticks(y_pos)
+    ax2.set_yticklabels([x[0] for x in model_tps], fontsize=9)
+    ax2.invert_yaxis()
+    ax2.set_xlim(0, 425)
+    ax2.set_xlabel("Median Effective Output Speed (output tokens / sec)", fontsize=9.5, fontweight="bold")
+    ax2.grid(axis="x", linestyle=":", alpha=0.5)
+    for idx, (_, med, lo, hi, _) in enumerate(model_tps):
+        ax2.text(med + 6, idx, f"{med:.0f} tok/s", va="center", fontsize=8.3, fontweight="bold", color="#222222")
+    ax2.set_title("B. Raw Generation Speed by Model (Median tok/s)\n(Higher tok/s != faster wall time: reasoning verbosity dominates)", fontsize=10.5, fontweight="bold", pad=14)
+
+    plt.tight_layout()
+    fig.savefig(out_dir / "speed_and_throughput.png", dpi=200)
+    plt.close(fig)
+    print(f"Generated 4 charts in {out_dir}")
 
 
 def main() -> int:
