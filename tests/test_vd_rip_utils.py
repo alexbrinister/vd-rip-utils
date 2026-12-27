@@ -471,6 +471,79 @@ class TestSrtProofread(unittest.TestCase):
         self.assertEqual(len(obj_dec["decisions"]), 1)
         self.assertEqual(obj_dec["decisions"][0]["action"], "keep")
 
+    def test_recitation_truncation_locks_offending_cue_and_retries(self):
+        cues = [
+            common.SrtCue(1, 0.0, 2.0, "Intro line."),
+            common.SrtCue(2, 2.0, 20.0, "Long copyrighted song lyric cue that triggers recitation filter."),
+            common.SrtCue(3, 21.0, 23.0, "Oh, Belma, look!"),
+        ]
+        seen_prompts: list[str] = []
+
+        def fake_call(**kwargs):
+            seen_prompts.append(kwargs["user_prompt"])
+            if len(seen_prompts) == 1:
+                raise ValueError(
+                    'Model did not return a valid JSON object: \'{"edits":[{"id":2,"text":"Long copyrighted song'
+                )
+            return {"edits": [{"id": 3, "text": "Oh, Velma, look!", "reason": "Belma -> Velma"}]}
+
+        orig_call = srt_proofread.call_openai_compatible
+        srt_proofread.call_openai_compatible = fake_call
+        try:
+            edits, rej = srt_proofread.proofread_cues_with_llm(
+                cues,
+                context_block="",
+                api_base="http://127.0.0.1:1/v1",
+                api_key=None,
+                model="test",
+                chunk_size=100,
+                overlap=5,
+                temperature=0.0,
+                timeout=30.0,
+                max_change_ratio=0.45,
+            )
+        finally:
+            srt_proofread.call_openai_compatible = orig_call
+
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertIn("[2] (LOCKED - DO NOT EDIT)", seen_prompts[1])
+        self.assertEqual(rej, 0)
+        self.assertEqual(len(edits), 1)
+        self.assertEqual(edits[0].cue_id, 3)
+        self.assertEqual(edits[0].new_text, "Oh, Velma, look!")
+
+        # Also test partial salvage + continuation (e.g., cue #1 salvaged, truncated on cue #2, continues at #3)
+        seen_prompts.clear()
+
+        def fake_partial_call(**kwargs):
+            seen_prompts.append(kwargs["user_prompt"])
+            if len(seen_prompts) == 1:
+                return srt_proofread.extract_json_object(
+                    '{"edits":[{"id":1,"text":"Intro line!","reason":"punct"},{"id":2,"text":"Long copyrighted'
+                )
+            return {"edits": [{"id": 3, "text": "Oh, Velma, look!", "reason": "Belma -> Velma"}]}
+
+        srt_proofread.call_openai_compatible = fake_partial_call
+        try:
+            edits2, rej2 = srt_proofread.proofread_cues_with_llm(
+                cues,
+                context_block="",
+                api_base="http://127.0.0.1:1/v1",
+                api_key=None,
+                model="test",
+                chunk_size=100,
+                overlap=5,
+                temperature=0.0,
+                timeout=30.0,
+                max_change_ratio=0.45,
+            )
+        finally:
+            srt_proofread.call_openai_compatible = orig_call
+
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertEqual(rej2, 0)
+        self.assertEqual([e.cue_id for e in edits2], [1, 3])
+
     def test_reasoning_effort_payload_and_fallback(self):
         _MockOpenAIHandler.response_edits = [{"id": 1, "text": "Oh, Velma!", "reason": "Belma -> Velma"}]
         _MockOpenAIHandler.response_by_model = {}

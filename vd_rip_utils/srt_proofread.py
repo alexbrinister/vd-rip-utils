@@ -251,6 +251,7 @@ def _salvage_truncated_array(raw: str, key: str, required_keys: tuple[str, ...])
     pos = m.end()
     items: list[dict] = []
     n = len(raw)
+    trunc_id: int | None = None
     while pos < n:
         while pos < n and raw[pos] in " \t\r\n,":
             pos += 1
@@ -261,11 +262,17 @@ def _salvage_truncated_array(raw: str, key: str, required_keys: tuple[str, ...])
         try:
             obj, end_pos = decoder.raw_decode(raw, pos)
         except json.JSONDecodeError:
+            trunc_id = _extract_truncated_edit_id(raw[pos:])
             break
         if isinstance(obj, dict) and all(k in obj for k in required_keys):
             items.append(obj)
         pos = end_pos
-    return {key: items} if items else None
+    if not items:
+        return None
+    out: dict = {key: items}
+    if trunc_id is not None:
+        out["_truncated_id"] = trunc_id
+    return out
 
 
 def extract_json_object(raw: str, *, salvage_key: str = "edits") -> dict:
@@ -414,9 +421,19 @@ def call_openai_compatible(
             return extract_json_object(content, salvage_key=salvage_key)
         except (ValueError, json.JSONDecodeError) as exc:
             last_parse_err = exc
+            # If the provider truncated mid-edit (e.g., copyright recitation filter on a long song cue),
+            # raise immediately so the caller can lock the offending cue ID rather than repeating the same failure.
+            if _extract_truncated_edit_id(content) is not None or finish_reason in ("content_filter", "recitation"):
+                raise
             if parse_attempt == 0:
                 continue
     raise last_parse_err or RuntimeError(f"Failed to parse JSON response from {url}")
+
+
+def _extract_truncated_edit_id(text: str) -> int | None:
+    """Return the last cue ID seen in a truncated JSON edit/decision snippet, if any."""
+    matches = re.findall(r'"id"\s*:\s*(\d+)', text)
+    return int(matches[-1]) if matches else None
 
 
 def change_ratio(old: str, new: str) -> float:
@@ -502,6 +519,7 @@ def build_chunk_prompt(
     end_idx: int,
     overlap: int,
     context_block: str,
+    skip_ids: set[int] | None = None,
 ) -> str:
     sections: list[str] = []
     if context_block:
@@ -512,7 +530,11 @@ def build_chunk_prompt(
         pre_lines = [f"[{c.index}] {c.text}" for c in cues[pre_start:start_idx]]
         sections.append("[CONTEXT ONLY - DO NOT EDIT]\n" + "\n".join(pre_lines))
 
-    edit_lines = [f"[{c.index}] {c.text}" for c in cues[start_idx:end_idx]]
+    locked = skip_ids or set()
+    edit_lines = [
+        f"[{c.index}] (LOCKED - DO NOT EDIT) {c.text}" if c.index in locked else f"[{c.index}] {c.text}"
+        for c in cues[start_idx:end_idx]
+    ]
     sections.append("[EDITABLE - RETURN JSON EDITS ONLY FOR THESE IDS]\n" + "\n".join(edit_lines))
 
     post_end = min(len(cues), end_idx + overlap)
@@ -549,71 +571,105 @@ def proofread_cues_with_llm(
 
     for start_idx in range(0, len(cues), chunk_size):
         end_idx = min(len(cues), start_idx + chunk_size)
-        allowed_ids = {c.index for c in cues[start_idx:end_idx]}
-        user_prompt = build_chunk_prompt(cues, start_idx, end_idx, overlap, context_block)
-
-        result = call_openai_compatible(
-            api_base=api_base,
-            api_key=api_key,
-            model=model,
-            system_prompt=SYSTEM_PROMPT,
-            user_prompt=user_prompt,
-            temperature=temperature,
-            timeout=timeout,
-            reasoning_effort=reasoning_effort,
-            compat_state=state,
-            usage_out=usage_out,
-        )
-        raw_edits = result.get("edits", [])
-        if not isinstance(raw_edits, list):
-            continue
-
-        for item in raw_edits:
-            if not isinstance(item, dict):
-                rejected += 1
-                continue
-            try:
-                cid = int(item["id"])
-                new_text = str(item["text"]).strip()
-            except (KeyError, TypeError, ValueError):
-                rejected += 1
-                continue
-            reason = str(item.get("reason", "")).strip() or "ASR/OCR correction"
-
-            if cid not in allowed_ids or cid in seen_ids or not new_text:
-                rejected += 1
-                continue
-            orig_cue = cue_by_id[cid]
-            if new_text == orig_cue.text:
-                continue
-
-            pos = pos_by_id[cid]
-            prev_text = cues[pos - 1].text if pos > 0 else None
-            next_text = cues[pos + 1].text if pos + 1 < len(cues) else None
-
-            # Guardrail: reject paraphrases, adjacent-line shifts/copies, edge drops, and truncations
-            if edit_violates_guardrails(
-                orig_cue.text,
-                new_text,
-                max_change_ratio,
-                prev_text=prev_text,
-                next_text=next_text,
-            ):
-                rejected += 1
-                continue
-
-            seen_ids.add(cid)
-            proposed.append(
-                ProposedEdit(
-                    cue_id=cid,
-                    start_sec=orig_cue.start_sec,
-                    end_sec=orig_cue.end_sec,
-                    old_text=orig_cue.text,
-                    new_text=new_text,
-                    reason=reason,
-                    source="llm",
-                )
+        sub_start = start_idx
+        skip_ids: set[int] = set()
+        for _ in range(4):
+            if sub_start >= end_idx:
+                break
+            allowed_ids = {c.index for c in cues[sub_start:end_idx]}
+            user_prompt = build_chunk_prompt(
+                cues, sub_start, end_idx, overlap, context_block, skip_ids=skip_ids
             )
+            try:
+                result = call_openai_compatible(
+                    api_base=api_base,
+                    api_key=api_key,
+                    model=model,
+                    system_prompt=SYSTEM_PROMPT,
+                    user_prompt=user_prompt,
+                    temperature=temperature,
+                    timeout=timeout,
+                    reasoning_effort=reasoning_effort,
+                    compat_state=state,
+                    usage_out=usage_out,
+                )
+            except ValueError as exc:
+                bad_id = _extract_truncated_edit_id(str(exc))
+                if bad_id is not None and bad_id in allowed_ids and bad_id not in skip_ids:
+                    skip_ids.add(bad_id)
+                    print(
+                        f"Warning: response truncated mid-edit on cue #{bad_id} "
+                        f"(likely provider recitation/content filter); retrying chunk with cue #{bad_id} locked.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    continue
+                raise
+
+            allowed_editable = allowed_ids - skip_ids
+            raw_edits = result.get("edits", [])
+            if isinstance(raw_edits, list):
+                for item in raw_edits:
+                    if not isinstance(item, dict):
+                        rejected += 1
+                        continue
+                    try:
+                        cid = int(item["id"])
+                        new_text = str(item["text"]).strip()
+                    except (KeyError, TypeError, ValueError):
+                        rejected += 1
+                        continue
+                    reason = str(item.get("reason", "")).strip() or "ASR/OCR correction"
+
+                    if cid not in allowed_editable or cid in seen_ids or not new_text:
+                        rejected += 1
+                        continue
+                    orig_cue = cue_by_id[cid]
+                    if new_text == orig_cue.text:
+                        continue
+
+                    pos = pos_by_id[cid]
+                    prev_text = cues[pos - 1].text if pos > 0 else None
+                    next_text = cues[pos + 1].text if pos + 1 < len(cues) else None
+
+                    # Guardrail: reject paraphrases, adjacent-line shifts/copies, edge drops, and truncations
+                    if edit_violates_guardrails(
+                        orig_cue.text,
+                        new_text,
+                        max_change_ratio,
+                        prev_text=prev_text,
+                        next_text=next_text,
+                    ):
+                        rejected += 1
+                        continue
+
+                    seen_ids.add(cid)
+                    proposed.append(
+                        ProposedEdit(
+                            cue_id=cid,
+                            start_sec=orig_cue.start_sec,
+                            end_sec=orig_cue.end_sec,
+                            old_text=orig_cue.text,
+                            new_text=new_text,
+                            reason=reason,
+                            source="llm",
+                        )
+                    )
+
+            trunc_id = result.get("_truncated_id")
+            if isinstance(trunc_id, int) and trunc_id in pos_by_id and pos_by_id[trunc_id] + 1 < end_idx:
+                next_pos = pos_by_id[trunc_id] + 1
+                if next_pos > sub_start:
+                    print(
+                        f"Warning: response truncated mid-edit on cue #{trunc_id} after salvaging "
+                        f"{len(raw_edits) if isinstance(raw_edits, list) else 0} edit(s); "
+                        f"continuing chunk from cue #{cues[next_pos].index}.",
+                        file=sys.stderr,
+                        flush=True,
+                    )
+                    sub_start = next_pos
+                    continue
+            break
     return proposed, rejected
 
 
